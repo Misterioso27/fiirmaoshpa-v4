@@ -3,14 +3,21 @@ import {
   LayoutDashboard, Users, TrendingUp, CreditCard,
   PhoneCall, Landmark, Briefcase, Bot, BarChart3,
   Shield, Settings, LogOut, Bell, ChevronDown,
-  Menu, X, User, LayoutList, Upload as UploadIcon, Megaphone
+  Menu, X, User, LayoutList, Upload as UploadIcon, Megaphone, MessageCircle
 } from 'lucide-react'
 import { clsx } from 'clsx'
 import useAuthStore from '@/store/auth'
-import { useState, useRef, useEffect } from 'react'
-import { supabase } from '@/lib/supabase'
+import { useState, useRef, useEffect, useCallback } from 'react'
+import { supabase, db } from '@/lib/supabase'
 import CurrencyTicker from '@/components/CurrencyTicker'
 import BannerCarousel from '@/components/BannerCarousel'
+
+const WHATSAPP_NUMBER = '5511945499699' // Reemplaza por el número oficial de WhatsApp de la financiera (sin + ni espacios)
+
+function buildWhatsAppUrl(phone, text) {
+  const cleanPhone = String(phone || WHATSAPP_NUMBER).replace(/\D/g, '') || WHATSAPP_NUMBER
+  return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(text)}`
+}
 
 const NAV = [
   { to: '/dashboard',   icon: LayoutDashboard, label: 'Dashboard',      module: 'dashboard'   },
@@ -29,104 +36,202 @@ const NAV = [
   { to: '/settings',    icon: Settings,        label: 'Configuración',  module: 'settings',    staffOnly: true },
 ]
 
-function NotificationDropdown() {
+function NotificationDropdown({ user, companyId }) {
   const [open, setOpen] = useState(false)
   const [items, setItems] = useState([])
   const [loading, setLoading] = useState(false)
+  const [clientId, setClientId] = useState(user?.client?.id || null)
   const ref = useRef(null)
   const navigate = useNavigate()
+  const isClient = user?.role?.code === 'client'
 
-  async function loadAlerts() {
+  useEffect(() => {
+    setClientId(user?.client?.id || null)
+    if (isClient && !user?.client?.id && user?.id) {
+      db.getClientByUserId(user.id, user?.email)
+        .then(c => { if (c?.id) setClientId(c.id) })
+        .catch(() => {})
+    }
+  }, [isClient, user?.id, user?.email, user?.client?.id])
+
+  const loadAlerts = useCallback(async () => {
+    if (!companyId) return
     setLoading(true)
     const list = []
     try {
-      const [
-        { data: prospectClients },
-        { data: pendingAds },
-        { data: pendingLoans },
-        { data: pendingApprovals },
-        { data: overdueLoans },
-      ] = await Promise.all([
-        supabase
-          .from('clients')
-          .select('id, client_code, first_name, last_name, status')
-          .in('status', ['prospect', 'Prospecto'])
-          .order('created_at', { ascending: false })
-          .limit(8),
-        supabase
-          .from('ad_banners')
-          .select('id, advertiser_name, company_name, status')
-          .in('status', ['pending', 'Pendiente'])
-          .limit(5),
-        supabase
-          .from('loan_applications')
-          .select('id, status')
-          .in('status', ['pending', 'submitted', 'Pendiente'])
-          .limit(5),
-        supabase
-          .from('approval_requests')
-          .select('id, status')
-          .in('status', ['pending', 'Pendiente'])
-          .limit(5),
-        supabase
-          .from('loans')
-          .select('id, status')
-          .in('status', ['overdue', 'defaulted', 'mora', 'En mora'])
-          .limit(5),
-      ])
+      if (isClient) {
+        if (clientId) {
+          const [{ data: myApps }, { data: myLoans }, { data: myInvs }] = await Promise.all([
+            supabase
+              .from('loan_applications')
+              .select('id, application_code, status, amount_requested, currency')
+              .eq('company_id', companyId)
+              .eq('client_id', clientId)
+              .order('created_at', { ascending: false })
+              .limit(5),
+            supabase
+              .from('loans')
+              .select('id, loan_code, status, balance_total, days_overdue, currency')
+              .eq('company_id', companyId)
+              .eq('client_id', clientId)
+              .order('created_at', { ascending: false })
+              .limit(5),
+            supabase
+              .from('investments')
+              .select('id, investment_code, status, current_balance, currency')
+              .eq('company_id', companyId)
+              .eq('client_id', clientId)
+              .order('created_at', { ascending: false })
+              .limit(5),
+          ])
 
-      ;(prospectClients || []).forEach(c => {
-        const fullName = `${c.first_name || ''} ${c.last_name || ''}`.trim() || c.client_code || 'Cliente'
-        list.push({
-          id: `prospect-${c.id}`,
-          badge: 'Prospecto',
-          label: `${fullName}${c.client_code ? ` (${c.client_code})` : ''}`,
-          to: '/clients',
+          ;(myApps || []).forEach(app => list.push({
+            id: `myapp-${app.id}`,
+            badge: `Solicitud ${app.status || ''}`.trim(),
+            label: `${app.application_code || 'Préstamo'}: ${Number(app.amount_requested || 0).toLocaleString('en-US')} ${app.currency || 'DOP'}`,
+            to: '/loans',
+          }))
+
+          ;(myLoans || []).forEach(ln => list.push({
+            id: `myloan-${ln.id}`,
+            badge: ln.status === 'overdue' ? `Atraso (${ln.days_overdue || 0}d)` : (ln.status || 'Préstamo'),
+            label: `${ln.loan_code || 'Préstamo'} — Saldo: ${Number(ln.balance_total || 0).toLocaleString('en-US')} ${ln.currency || 'DOP'}`,
+            to: '/loans',
+          }))
+
+          ;(myInvs || []).forEach(iv => list.push({
+            id: `myinv-${iv.id}`,
+            badge: iv.status || 'Inversión',
+            label: `${iv.investment_code || 'Inversión'} — Balance: ${Number(iv.current_balance || 0).toLocaleString('en-US')} ${iv.currency || 'DOP'}`,
+            to: '/investments',
+          }))
+        }
+
+        if (user?.email) {
+          const { data: myBanners } = await supabase
+            .from('ad_banners')
+            .select('id, company_name, advertiser_name, status, payment_status')
+            .eq('advertiser_email', user.email)
+            .order('created_at', { ascending: false })
+            .limit(5)
+
+          ;(myBanners || []).forEach(bn => list.push({
+            id: `myad-${bn.id}`,
+            badge: `${bn.status || 'pendiente'} / ${bn.payment_status || 'pendiente'}`,
+            label: `Anuncio: ${bn.company_name || bn.advertiser_name}`,
+            to: '/advertising',
+          }))
+        }
+      } else {
+        const [
+          { data: prospectClients },
+          { data: pendingAds },
+          { data: pendingLoans },
+          { data: pendingApprovals },
+          { data: overdueLoans },
+        ] = await Promise.all([
+          supabase
+            .from('clients')
+            .select('id, client_code, first_name, last_name, status')
+            .eq('company_id', companyId)
+            .in('status', ['prospect', 'Prospecto'])
+            .order('created_at', { ascending: false })
+            .limit(8),
+          supabase
+            .from('ad_banners')
+            .select('id, advertiser_name, company_name, status')
+            .in('status', ['pending', 'Pendiente'])
+            .limit(5),
+          supabase
+            .from('loan_applications')
+            .select('id, application_code, status')
+            .eq('company_id', companyId)
+            .in('status', ['pending', 'submitted', 'in_review', 'Pendiente'])
+            .limit(5),
+          supabase
+            .from('approval_requests')
+            .select('id, status')
+            .in('status', ['pending', 'Pendiente'])
+            .limit(5),
+          supabase
+            .from('loans')
+            .select('id, loan_code, status, days_overdue')
+            .eq('company_id', companyId)
+            .in('status', ['overdue', 'defaulted', 'mora', 'En mora'])
+            .limit(5),
+        ])
+
+        ;(prospectClients || []).forEach(c => {
+          const fullName = `${c.first_name || ''} ${c.last_name || ''}`.trim() || c.client_code || 'Cliente'
+          list.push({
+            id: `prospect-${c.id}`,
+            badge: 'Prospecto',
+            label: `${fullName}${c.client_code ? ` (${c.client_code})` : ''}`,
+            to: '/clients',
+          })
         })
-      })
 
-      ;(pendingAds || []).forEach(a => list.push({
-        id: `ad-${a.id}`,
-        badge: 'Publicidad',
-        label: `Solicitud: ${a.company_name || a.advertiser_name}`,
-        to: '/advertising',
-      }))
+        ;(pendingAds || []).forEach(a => list.push({
+          id: `ad-${a.id}`,
+          badge: 'Publicidad',
+          label: `Solicitud: ${a.company_name || a.advertiser_name}`,
+          to: '/advertising',
+        }))
 
-      ;(pendingLoans || []).forEach(l => list.push({
-        id: `loan-${l.id}`,
-        badge: 'Préstamo',
-        label: 'Solicitud de préstamo pendiente',
-        to: '/loans',
-      }))
+        ;(pendingLoans || []).forEach(l => list.push({
+          id: `loan-${l.id}`,
+          badge: 'Préstamo',
+          label: l.application_code ? `Solicitud ${l.application_code}` : 'Solicitud de préstamo pendiente',
+          to: '/loans',
+        }))
 
-      ;(pendingApprovals || []).forEach(ap => list.push({
-        id: `ap-${ap.id}`,
-        badge: 'Aprobación',
-        label: 'Solicitud pendiente de aprobación',
-        to: '/investments',
-      }))
+        ;(pendingApprovals || []).forEach(ap => list.push({
+          id: `ap-${ap.id}`,
+          badge: 'Aprobación',
+          label: 'Solicitud pendiente de aprobación',
+          to: '/investments',
+        }))
 
-      ;(overdueLoans || []).forEach(ov => list.push({
-        id: `ov-${ov.id}`,
-        badge: 'Cobranza',
-        label: 'Préstamo en mora requiere atención',
-        to: '/collections',
-      }))
+        ;(overdueLoans || []).forEach(ov => list.push({
+          id: `ov-${ov.id}`,
+          badge: 'Cobranza',
+          label: ov.loan_code ? `${ov.loan_code} (${ov.days_overdue || 0}d mora)` : 'Préstamo en mora requiere atención',
+          to: '/collections',
+        }))
+      }
     } catch (err) {
       console.error('Error cargando alertas:', err)
     }
     setItems(list)
     setLoading(false)
-  }
+  }, [companyId, isClient, clientId, user?.email])
 
   useEffect(() => {
     loadAlerts()
+
+    const channel = supabase
+      .channel(`hpa-realtime-alerts-${companyId}-${user?.id || 'anon'}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'loan_applications' }, () => loadAlerts())
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'loans' }, () => loadAlerts())
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'investments' }, () => loadAlerts())
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'ad_banners' }, () => loadAlerts())
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'clients' }, () => loadAlerts())
+      .subscribe()
+
     function handleOutside(e) {
       if (ref.current && !ref.current.contains(e.target)) setOpen(false)
     }
     document.addEventListener('mousedown', handleOutside)
-    return () => document.removeEventListener('mousedown', handleOutside)
-  }, [])
+    return () => {
+      document.removeEventListener('mousedown', handleOutside)
+      supabase.removeChannel(channel)
+    }
+  }, [loadAlerts, companyId, user?.id])
+
+  const waSupportUrl = buildWhatsAppUrl(
+    WHATSAPP_NUMBER,
+    `Hola FIIRMAOSHPA, soy ${user?.full_name || user?.email || 'Usuario'} (${user?.client?.client_code || 'Portal'}). Necesito asistencia sobre mi operación en la plataforma.`
+  )
 
   return (
     <div className="relative" ref={ref}>
@@ -155,33 +260,44 @@ function NotificationDropdown() {
       {open && (
         <div
           className="absolute right-0 top-full mt-2 rounded-xl shadow-2xl z-50 overflow-hidden border"
-          style={{ background: 'var(--dark-800)', borderColor: 'var(--dark-border)', width: '20rem' }}
+          style={{ background: 'var(--dark-800)', borderColor: 'var(--dark-border)', width: '21rem' }}
         >
           <div
             className="px-4 py-2.5 flex items-center justify-between"
             style={{ background: 'var(--dark-900)', borderBottom: '1px solid var(--dark-border)' }}
           >
             <span className="text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--gold-primary)' }}>
-              Notificaciones ({items.length})
+              {isClient ? `Mis Alertas (${items.length})` : `Notificaciones (${items.length})`}
             </span>
-            <button
-              type="button"
-              onClick={() => setOpen(false)}
-              className="text-xs cursor-pointer"
-              style={{ color: 'rgba(255,255,255,0.45)' }}
-            >
-              Cerrar
-            </button>
+            <div className="flex items-center gap-2">
+              <a
+                href={waSupportUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[11px] font-semibold px-2 py-0.5 rounded inline-flex items-center gap-1"
+                style={{ background: 'rgba(34,197,94,0.16)', color: '#4ADE80' }}
+              >
+                <MessageCircle size={11} /> WhatsApp
+              </a>
+              <button
+                type="button"
+                onClick={() => setOpen(false)}
+                className="text-xs cursor-pointer"
+                style={{ color: 'rgba(255,255,255,0.45)' }}
+              >
+                Cerrar
+              </button>
+            </div>
           </div>
 
           <div className="p-2 max-h-72 overflow-y-auto space-y-1">
             {loading ? (
               <p className="text-xs text-center py-4" style={{ color: 'rgba(255,255,255,0.45)' }}>
-                Consultando...
+                Consultando en tiempo real...
               </p>
             ) : items.length === 0 ? (
               <p className="text-xs text-center py-4" style={{ color: 'rgba(255,255,255,0.45)' }}>
-                No hay solicitudes pendientes
+                {isClient ? 'No tienes movimientos o avisos pendientes' : 'No hay solicitudes pendientes'}
               </p>
             ) : (
               items.map(it => (
@@ -218,6 +334,7 @@ function ProfileDropdown({ user, onLogout }) {
   const [open, setOpen] = useState(false)
   const ref = useRef(null)
   const navigate = useNavigate()
+  const isClient = user?.role?.code === 'client'
 
   useEffect(() => {
     function handle(e) {
@@ -229,6 +346,18 @@ function ProfileDropdown({ user, onLogout }) {
 
   const initials = user?.full_name
     ?.split(' ').map(w => w[0]).slice(0, 2).join('').toUpperCase() || 'U'
+
+  const profileMenuItems = isClient
+    ? [
+        { icon: CreditCard, label: 'Mis Préstamos', sub: 'Solicitar y ver cuotas', to: '/loans' },
+        { icon: TrendingUp, label: 'Mis Inversiones', sub: 'Depositar y ver rendimientos', to: '/investments' },
+        { icon: Megaphone,  label: 'Mi Publicidad', sub: 'Solicitar espacios y anuncios', to: '/advertising' },
+      ]
+    : [
+        { icon: User,     label: 'Mi Perfil',     sub: 'Ver perfil de empleado', to: '/employees' },
+        { icon: Settings, label: 'Configuración', sub: 'Parámetros del sistema',  to: '/settings'  },
+        { icon: Shield,   label: 'Auditoría',     sub: 'Historial de acciones',   to: '/audit'     },
+      ]
 
   return (
     <div className="relative" ref={ref}>
@@ -245,7 +374,7 @@ function ProfileDropdown({ user, onLogout }) {
             {user?.full_name?.split(' ')[0]}
           </p>
           <p className="text-2xs leading-tight" style={{ color: 'var(--gold-primary)' }}>
-            {user?.role?.name || 'Super Admin'}
+            {user?.role?.name || (isClient ? 'Cliente' : 'Super Admin')}
           </p>
         </div>
         <ChevronDown size={13} className={`hidden md:block transition-transform ${open ? 'rotate-180' : ''}`}
@@ -266,11 +395,16 @@ function ProfileDropdown({ user, onLogout }) {
                   {user?.full_name}
                 </p>
                 <p className="text-xs leading-tight mt-0.5" style={{ color: 'var(--gold-primary)' }}>
-                  {user?.role?.name || 'Super Administrador'}
+                  {user?.role?.name || (isClient ? 'Cliente' : 'Super Administrador')}
                 </p>
                 <p className="text-2xs leading-tight truncate" style={{ color: 'rgba(255,255,255,0.3)' }}>
                   {user?.email}
                 </p>
+                {user?.client?.client_code && (
+                  <p className="text-2xs leading-tight truncate mt-0.5" style={{ color: '#4ADE80' }}>
+                    Código: {user.client.client_code}
+                  </p>
+                )}
               </div>
             </div>
           </div>
@@ -280,11 +414,7 @@ function ProfileDropdown({ user, onLogout }) {
             <p className="text-2xs" style={{ color: 'rgba(255,255,255,0.4)' }}>{user?.branch?.name || 'Sede Principal'}</p>
           </div>
           <div className="p-2">
-            {[
-              { icon: User,     label: 'Mi Perfil',     sub: 'Ver perfil de empleado', to: '/employees' },
-              { icon: Settings, label: 'Configuración', sub: 'Parámetros del sistema',  to: '/settings'  },
-              { icon: Shield,   label: 'Auditoría',     sub: 'Historial de acciones',   to: '/audit'     },
-            ].map(item => (
+            {profileMenuItems.map(item => (
               <button key={item.to}
                 className="w-full flex items-center gap-3 px-3 py-2 rounded-lg transition-colors text-left"
                 style={{ color: 'rgba(255,255,255,0.7)' }}
@@ -326,6 +456,11 @@ function Sidebar({ open, onClose, bannerPosition }) {
 
   const initials = user?.full_name
     ?.split(' ').map(w => w[0]).slice(0, 2).join('').toUpperCase() || 'U'
+
+  const waUrl = buildWhatsAppUrl(
+    WHATSAPP_NUMBER,
+    `Hola FIIRMAOSHPA, soy ${user?.full_name || user?.email || 'Cliente'} (${user?.client?.client_code || 'Portal'}). Deseo coordinar/confirmar una operación.`
+  )
 
   return (
     <>
@@ -382,6 +517,18 @@ function Sidebar({ open, onClose, bannerPosition }) {
               </NavLink>
             )
           })}
+
+          <a
+            href={waUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={onClose}
+            className="sidebar-link"
+            style={{ color: '#4ADE80' }}
+          >
+            <MessageCircle className="icon" />
+            <span>WhatsApp Directo</span>
+          </a>
         </nav>
 
         <div className="px-3 py-4" style={{ borderTop: '1px solid var(--dark-border)' }}>
@@ -411,6 +558,7 @@ function Sidebar({ open, onClose, bannerPosition }) {
 function Header({ onMenuToggle, bannerPosition }) {
   const { user, logout } = useAuthStore()
   const navigate = useNavigate()
+  const companyId = user?.company?.id || 'a0000000-0000-4000-8000-000000000001'
 
   async function handleLogout() {
     await logout()
@@ -439,7 +587,7 @@ function Header({ onMenuToggle, bannerPosition }) {
         )}
       </div>
       <div className="flex items-center gap-2 ml-auto">
-        <NotificationDropdown />
+        <NotificationDropdown user={user} companyId={companyId} />
         <div className="w-px h-5 hidden md:block" style={{ background: 'var(--dark-border)' }} />
         <ProfileDropdown user={user} onLogout={handleLogout} />
       </div>
