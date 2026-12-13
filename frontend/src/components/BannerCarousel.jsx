@@ -1,101 +1,166 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useCallback } from 'react'
+import { ChevronLeft, ChevronRight, ExternalLink, MessageCircle } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
 
-const TV_CONFIG = {
-  header:        { widget: 'ticker-tape',      height: 46  },
-  footer:        { widget: 'ticker-tape',      height: 46  },
-  dashboard_top: { widget: 'market-overview',  height: 220 },
-  sidebar:       { widget: 'market-overview',  height: 400 },
+const WHATSAPP_NUMBER = '5511945499699'
+
+function buildBannerWhatsAppUrl(banner) {
+  const brand = banner?.company_name || banner?.advertiser_name || 'Publicidad FIIRMAOSHPA'
+  const msg = `Hola FIIRMAOSHPA, vi el anuncio de "${brand}" en la plataforma y deseo más información.`
+  return `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(msg)}`
 }
 
-function TradingViewFallback({ position }) {
-  const ref = useRef(null)
-  const cfg = TV_CONFIG[position] || TV_CONFIG.header
-
-  useEffect(() => {
-    if (!ref.current) return
-    // TradingView exige un div interno con esta clase exacta antes del script — sin esto el widget nunca se pinta
-    ref.current.innerHTML = '<div class="tradingview-widget-container__widget"></div>'
-    const script = document.createElement('script')
-    script.src = `https://s3.tradingview.com/external-embedding/embed-widget-${cfg.widget}.js`
-    script.async = true
-    script.innerHTML = JSON.stringify(
-      cfg.widget === 'ticker-tape'
-        ? { symbols: [{ proName: 'FX_IDC:USDDOP', title: 'USD/DOP' }, { proName: 'FX_IDC:USDBRL', title: 'USD/BRL' }, { proName: 'FOREXCOM:DXY', title: 'DXY' }], colorTheme: 'light', isTransparent: false, displayMode: 'compact', locale: 'es' }
-        : { colorTheme: 'light', dateRange: '1D', showChart: false, locale: 'es', width: '100%', height: cfg.height, tabs: [{ title: 'Divisas', symbols: [{ s: 'FX_IDC:USDDOP', d: 'USD/DOP' }, { s: 'FX_IDC:USDBRL', d: 'USD/BRL' }] }] }
-    )
-    ref.current.appendChild(script)
-  }, [position])
-
-  return (
-    <div className="w-full overflow-hidden rounded-xl border border-hpa-slate-2 bg-white relative" style={{ height: cfg.height }}>
-      <div ref={ref} className="tradingview-widget-container w-full h-full" />
-      <span className="absolute top-1 right-2 text-2xs text-hpa-slate-4 bg-white/80 px-1 rounded">Espacio disponible para publicidad</span>
-    </div>
-  )
-}
-
-export default function BannerCarousel({ position = 'header' }) {
+export default function BannerCarousel({ position = 'footer' }) {
   const [banners, setBanners] = useState([])
-  const [current, setCurrent] = useState(0)
-  useEffect(() => {
-    async function load() {
+  const [index, setIndex] = useState(0)
+  const [brokenIds, setBrokenIds] = useState({})
+
+  const loadActiveBanners = useCallback(async () => {
+    try {
       const today = new Date().toISOString().split('T')[0]
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('ad_banners')
-        .select('*, ad_spaces(position)')
+        .select('*')
         .eq('status', 'active')
-        .eq('payment_status', 'paid')
-        .lte('start_date', today)
-        .gte('end_date', today)
-      if (data) {
-        const filtered = data.filter(b => b.ad_spaces?.position === position)
-        setBanners(filtered)
-      }
+        .order('created_at', { ascending: false })
+
+      if (error) throw error
+
+      const valid = (data || []).filter((b) => {
+        if (b.start_date && b.start_date > today) return false
+        if (b.end_date && b.end_date < today) return false
+        return true
+      })
+
+      setBanners(valid)
+      setIndex(0)
+      setBrokenIds({})
+    } catch (err) {
+      console.error('Error cargando banners:', err)
     }
-    load()
-  }, [position])
+  }, [])
+
+  useEffect(() => {
+    loadActiveBanners()
+
+    const channel = supabase
+      .channel(`hpa-banners-${position}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'ad_banners' }, () => {
+        loadActiveBanners()
+      })
+      .subscribe()
+
+    return () => {
+      supabase.removeChannel(channel)
+    }
+  }, [loadActiveBanners, position])
+
   useEffect(() => {
     if (banners.length <= 1) return
     const timer = setInterval(() => {
-      setCurrent(c => (c + 1) % banners.length)
-    }, 5000)
+      setIndex((prev) => (prev + 1) % banners.length)
+    }, 6000)
     return () => clearInterval(timer)
-  }, [banners])
-  if (!banners.length) return <TradingViewFallback position={position} />
-  const banner = banners[current]
-  const heights = {
-    header: 'h-16',
-    dashboard_top: 'h-24',
-    footer: 'h-16',
-    sidebar: 'h-48'
+  }, [banners.length])
+
+  if (!banners.length) return null
+
+  const current = banners[index % banners.length]
+  const hasImage =
+    typeof current.image_url === 'string' &&
+    (current.image_url.startsWith('http://') || current.image_url.startsWith('https://')) &&
+    !current.image_url.includes('share.google') &&
+    !brokenIds[current.id]
+
+  const targetHref =
+    current.link_url &&
+    (current.link_url.startsWith('http://') || current.link_url.startsWith('https://'))
+      ? current.link_url
+      : buildBannerWhatsAppUrl(current)
+
+  const prevSlide = (e) => {
+    e.stopPropagation()
+    e.preventDefault()
+    setIndex((prev) => (prev - 1 + banners.length) % banners.length)
   }
+
+  const nextSlide = (e) => {
+    e.stopPropagation()
+    e.preventDefault()
+    setIndex((prev) => (prev + 1) % banners.length)
+  }
+
   return (
-    <div className={`relative w-full ${heights[position] || 'h-16'} overflow-hidden rounded-xl`}>
-      {banners.map((b, i) => (
-        <a key={b.id} href={b.link_url || '#'} target="_blank" rel="noreferrer"
-          className={`absolute inset-0 transition-opacity duration-700 ${i === current ? 'opacity-100' : 'opacity-0'}`}>
-          {b.image_url ? (
-            <img src={b.image_url} alt={b.alt_text || b.advertiser_name}
-              className="w-full h-full object-cover" />
-          ) : (
-            <div className="w-full h-full bg-gradient-to-r from-hpa-700 to-hpa-600 flex items-center justify-center">
-              <p className="text-white font-semibold text-sm">{b.company_name || b.advertiser_name}</p>
-            </div>
-          )}
-        </a>
-      ))}
+    <div
+      className="relative rounded-xl border overflow-hidden flex items-center justify-between gap-3 px-4 py-2.5"
+      style={{
+        background: 'var(--dark-800)',
+        borderColor: 'var(--dark-border)',
+        color: '#FFFFFF',
+      }}
+    >
+      <a
+        href={targetHref}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="flex items-center gap-3 min-w-0 flex-1 group"
+      >
+        {hasImage ? (
+          <img
+            src={current.image_url}
+            alt={current.alt_text || current.company_name || current.advertiser_name}
+            className="h-10 w-auto max-w-[140px] object-contain rounded bg-white/10 p-1 flex-shrink-0"
+            onError={() => setBrokenIds((prev) => ({ ...prev, [current.id]: true }))}
+          />
+        ) : (
+          <span
+            className="px-2.5 py-1 rounded text-xs font-bold flex-shrink-0"
+            style={{ background: 'var(--gold-dim)', color: 'var(--gold-primary)' }}
+          >
+            {current.company_name || current.advertiser_name || 'ANUNCIO'}
+          </span>
+        )}
+
+        <div className="min-w-0">
+          <p className="text-xs font-semibold truncate group-hover:underline">
+            {current.alt_text || current.company_name || current.advertiser_name}
+          </p>
+          <p className="text-[11px] truncate" style={{ color: 'rgba(255,255,255,0.6)' }}>
+            {current.advertiser_name}
+            {current.company_name ? ` · ${current.company_name}` : ''}
+          </p>
+        </div>
+
+        {current.link_url ? (
+          <ExternalLink size={14} className="flex-shrink-0 opacity-70" />
+        ) : (
+          <MessageCircle size={14} className="flex-shrink-0 text-emerald-400" />
+        )}
+      </a>
+
       {banners.length > 1 && (
-        <div className="absolute bottom-1 right-2 flex gap-1">
-          {banners.map((_, i) => (
-            <button key={i} onClick={() => setCurrent(i)}
-              className={`w-1.5 h-1.5 rounded-full transition-all ${i === current ? 'bg-white' : 'bg-white/40'}`} />
-          ))}
+        <div className="flex items-center gap-1 flex-shrink-0">
+          <button
+            type="button"
+            onClick={prevSlide}
+            className="p-1 rounded hover:bg-white/10"
+            aria-label="Anterior"
+          >
+            <ChevronLeft size={14} />
+          </button>
+          <span className="text-[10px] px-1 opacity-75">
+            {(index % banners.length) + 1}/{banners.length}
+          </span>
+          <button
+            type="button"
+            onClick={nextSlide}
+            className="p-1 rounded hover:bg-white/10"
+            aria-label="Siguiente"
+          >
+            <ChevronRight size={14} />
+          </button>
         </div>
       )}
-      <div className="absolute top-1 right-2">
-        <span className="text-2xs text-white/50 bg-black/20 px-1 rounded">Publicidad</span>
-      </div>
     </div>
   )
 }
