@@ -1,10 +1,12 @@
 import { useState, useEffect, useCallback } from 'react'
 import { Plus, CreditCard, Calculator, Upload, ShieldAlert,
-         CheckCircle2, Edit2, CheckSquare, XSquare, DollarSign, Building2, FileCheck2 } from 'lucide-react'
+         CheckCircle2, Edit2, CheckSquare, XSquare, DollarSign, Building2, FileCheck2, MessageCircle } from 'lucide-react'
 import { db, supabase, fmt, fmtDate } from '@/lib/supabase'
 import { StatusBadge, Modal, Field, Pagination, Empty, Spinner, Tabs } from '@/components/ui'
 import BankTransferInfo from '@/components/BankTransferInfo'
 import useAuthStore from '@/store/auth'
+
+const WHATSAPP_NUMBER = '5511945499699'
 
 const CURRENCIES = {
   DOP: { symbol: 'RD$', label: 'Peso Dominicano', flag: '🇩🇴' },
@@ -50,6 +52,19 @@ const SELLO_URL = 'https://ylodmopafxauvwurfweh.supabase.co/storage/v1/object/pu
 function fmtCurrency(amount, currency = 'DOP') {
   const c = CURRENCIES[currency] || CURRENCIES.DOP
   return `${c.symbol} ${parseFloat(amount || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+}
+
+function buildLoanWhatsAppUrl(item, isLoanRecord = false) {
+  const code = isLoanRecord
+    ? (item?.loan_code || 'Préstamo')
+    : (item?.application_code || 'Solicitud')
+  const clientName = `${item?.clients?.first_name || ''} ${item?.clients?.last_name || ''}`.trim() || 'Cliente'
+  const currency = item?.currency || 'DOP'
+  const rawAmount = isLoanRecord
+    ? (item?.balance_total ?? item?.principal_amount ?? 0)
+    : (item?.approved_amount || item?.amount_requested || 0)
+  const msg = `Hola FIIRMAOSHPA, contacto sobre ${isLoanRecord ? 'préstamo' : 'solicitud'} ${code} (${clientName}) por ${fmtCurrency(rawAmount, currency)}.`
+  return `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(msg)}`
 }
 
 function calcularEstructura({ monto, tasaMensual, meses, cuotasManual, frecuencia, ingresoNeto, fechaInicio, currency = 'DOP' }) {
@@ -511,565 +526,641 @@ export default function Loans() {
     setSaving(false)
   }
 
-  async function approveApplication() {
+  async function confirmApproval() {
     if (isClient) return
-    if (!approveItem || approveAnalisis.error) return
     setApproveSaving(true)
     try {
-      await supabase.from('loan_applications').update({
-        status: 'approved', approved_amount: parseFloat(approveForm.approved_amount),
-        approved_rate: parseFloat(approveForm.approved_rate), approved_term: parseFloat(approveForm.approved_term),
-        approved_by: user.id, approved_at: new Date().toISOString(), conditions: approveForm.conditions || null,
-        ai_analysis: { ...(approveItem.ai_analysis || {}), frequency: approveForm.frequency, rate_monthly: parseFloat(approveForm.approved_rate), total_periods: approveAnalisis.totalCuotas, cuota_individual: approveAnalisis.montoCuota, total_interes: approveAnalisis.totalInteres, total_pagar: approveAnalisis.totalPagar },
-      }).eq('id', approveItem.id)
+      const monto = parseFloat(approveForm.approved_amount), tasa = parseFloat(approveForm.approved_rate), meses = parseFloat(approveForm.approved_term)
+      if (!monto || monto <= 0) throw new Error('Monto aprobado inválido')
+      if (!tasa  || tasa  <= 0) throw new Error('Tasa mensual inválida')
+      if (!meses || meses <= 0) throw new Error('Plazo en meses inválido')
+      const calc = calcularEstructura({ monto, tasaMensual: tasa, meses, cuotasManual: approveForm.cuotas_manual, frecuencia: approveForm.frequency || 'monthly', fechaInicio: approveForm.disbursement_date, currency: approveForm.currency || 'DOP' })
+      const nuevoAi = { ...(approveItem.ai_analysis || {}), frequency: approveForm.frequency || 'monthly', rate_monthly: tasa, total_periods: calc.totalCuotas, cuota_individual: calc.montoCuota, total_interes: calc.totalInteres, total_pagar: calc.totalPagar, approved_at: new Date().toISOString(), cronograma: calc.cuotas.map(c => ({ num: c.num, fecha: c.fechaVencISO, monto: c.monto })) }
+      const { error } = await supabase.from('loan_applications').update({ status: 'approved', approved_amount: monto, approved_rate: tasa, approved_term: meses, currency: approveForm.currency || 'DOP', approved_by: user.id, approved_at: new Date().toISOString(), analyst_notes: approveForm.conditions ? `[CONDICIONES]: ${approveForm.conditions}` : approveItem.analyst_notes, ai_analysis: nuevoAi }).eq('id', approveItem.id)
+      if (error) throw error
+      alert('✅ Solicitud aprobada.')
       setShowApproveModal(false); setApproveItem(null); load()
-      alert('✅ Solicitud aprobada. Ahora puedes generar el pagaré y proceder al desembolso.')
     } catch (err) { alert('❌ ' + err.message) }
     setApproveSaving(false)
   }
 
-  async function executeDisbursal() {
+  async function confirmDisbursal() {
     if (isClient) return
-    if (!disbursalItem) return
     setDisbursalSaving(true)
     try {
-      const item = disbursalItem
-      const ai   = item.ai_analysis || {}
-      const monto    = parseFloat(item.approved_amount || item.amount_requested)
-      const tasa     = parseFloat(item.approved_rate   || ai.rate_monthly || 10)
-      const mesesNum = parseFloat(item.approved_term   || item.term_months || 3)
-      const freq     = ai.frequency || 'monthly'
-      const currency = disbursalForm.currency || item.currency || 'DOP'
-      const calc = calcularEstructura({ monto, tasaMensual: tasa, meses: mesesNum, cuotasManual: ai.total_periods, frecuencia: freq, currency, fechaInicio: disbursalForm.disbursement_date })
-      if (calc.cuotas.length === 0) throw new Error('Error en el cálculo del cronograma')
-      const totalCuotas = calc.totalCuotas
-      const cuotaMonto  = calc.montoCuota
-      const diasPeriodo = freq === 'weekly' ? 7 : freq === 'biweekly' ? 15 : 30
-      const fechaBase   = new Date(disbursalForm.disbursement_date)
-      const primerPago  = new Date(fechaBase)
-      if (freq === 'monthly') primerPago.setMonth(primerPago.getMonth() + 1)
-      else primerPago.setDate(primerPago.getDate() + diasPeriodo)
-      const ultimoPago = new Date(fechaBase)
-      if (freq === 'monthly') ultimoPago.setMonth(ultimoPago.getMonth() + totalCuotas)
-      else ultimoPago.setDate(ultimoPago.getDate() + diasPeriodo * totalCuotas)
-      const { count: loanCount } = await supabase.from('loans').select('*', { count: 'exact', head: true }).eq('company_id', companyId)
-      const loan_code = `HPA-L-${String((loanCount || 0) + 1).padStart(4, '0')}`
-      const { data: loanData, error: loanError } = await supabase.from('loans').insert({
-        company_id: companyId, branch_id: branchId, client_id: item.client_id,
-        application_id: item.id, product_id: item.product_id || null, loan_code,
-        type: item.type, currency, principal: monto, rate_monthly: tasa, rate_annual: tasa * 12,
-        term_months: mesesNum, payment_amount: cuotaMonto, total_interest: calc.totalInteres,
-        total_amount: calc.totalPagar, origination_fee: 0, balance_principal: monto,
-        balance_interest: 0, balance_penalties: 0, balance_total: calc.totalPagar,
-        disbursed_at: disbursalForm.disbursement_date,
-        first_payment_date: primerPago.toISOString().split('T')[0],
-        last_payment_date:  ultimoPago.toISOString().split('T')[0],
-        next_payment_date:  primerPago.toISOString().split('T')[0],
-        status: 'active', days_overdue: 0, disbursed_by: user.id,
-      }).select().single()
-      if (loanError) throw new Error('Error al crear préstamo: ' + loanError.message)
-      await supabase.from('loan_schedule').insert(
-        calc.cuotas.map(c => ({ loan_id: loanData.id, installment_num: c.num, due_date: c.fechaVencISO, principal: c.principal, interest: c.interes, total_due: c.monto, principal_paid: 0, interest_paid: 0, penalty_paid: 0, total_paid: 0, balance: c.saldoRestante, status: 'pending', days_overdue: 0, penalty_amount: 0 }))
-      )
-      await supabase.from('collection_cases').insert({ company_id: companyId, branch_id: branchId, client_id: item.client_id, loan_id: loanData.id, stage: 'preventive', status: 'open', days_overdue: 0, amount_overdue: 0, installments_due: 0 })
-      if (disbursalForm.method === 'cash') {
-        const { data: openReg } = await supabase.from('cash_registers').select('id').eq('company_id', companyId).eq('status', 'open').eq('currency', currency).limit(1).maybeSingle()
-        if (openReg) {
-          const { data: openSession } = await supabase.from('cash_sessions').select('id, opening_balance, total_income, total_expense').eq('register_id', openReg.id).eq('status', 'open').maybeSingle()
-          if (openSession) {
-            const { count: mvCount } = await supabase.from('cash_movements').select('*', { count: 'exact', head: true }).eq('session_id', openSession.id)
-            const current = (openSession.opening_balance || 0) + (openSession.total_income || 0) - (openSession.total_expense || 0)
-            await supabase.from('cash_movements').insert({ session_id: openSession.id, company_id: companyId, movement_number: `MV-${String((mvCount || 0) + 1).padStart(4, '0')}`, type: 'expense', category: 'loan_disbursement', reference_type: 'loan', reference_id: loanData.id, amount: monto, currency, fx_rate: 1, amount_base: monto, balance_after: Math.max(0, current - monto), description: `Desembolso préstamo ${loan_code}`, client_id: item.client_id, created_by: user.id })
-          }
-        } else {
-          alert(`⚠️ No hay una caja en ${currency} abierta — el desembolso se completó pero no quedó registrado en ninguna caja. Abre una sesión de caja en ${currency} y regístralo manualmente si hace falta.`)
-        }
-      }
-      setShowDisbursalModal(false); setDisbursalItem(null); load()
-      alert(`✅ Préstamo desembolsado.\nCódigo: ${loan_code}\nMonto: ${fmtCurrency(monto, currency)}\n${totalCuotas} cuotas de ${fmtCurrency(cuotaMonto, currency)}`)
+      const monto = parseFloat(disbursalItem.approved_amount || disbursalItem.amount_requested || 0)
+      const tasa  = parseFloat(disbursalItem.approved_rate   || disbursalItem.ai_analysis?.rate_monthly || 10)
+      const meses = parseFloat(disbursalItem.approved_term   || disbursalItem.term_months || 3)
+      const freq  = disbursalItem.ai_analysis?.frequency     || 'monthly'
+      const cur   = disbursalForm.currency || disbursalItem.currency || 'DOP'
+      const calc  = calcularEstructura({ monto, tasaMensual: tasa, meses, cuotasManual: disbursalItem.ai_analysis?.total_periods, frecuencia: freq, fechaInicio: disbursalForm.disbursement_date, currency: cur })
+      const loanCode = `LN-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`
+      const { error: insErr } = await supabase.from('loans').insert({
+        company_id: companyId, branch_id: branchId, client_id: disbursalItem.client_id,
+        application_id: disbursalItem.id, loan_code: loanCode,
+        type: disbursalItem.type || 'personal', currency: cur,
+        principal_amount: monto, interest_rate_monthly: tasa,
+        term_months: meses, total_installments: calc.totalCuotas,
+        installment_amount: calc.montoCuota, total_payable: calc.totalPagar,
+        balance_principal: monto, balance_interest: calc.totalInteres, balance_total: calc.totalPagar,
+        disbursed_at: disbursalForm.disbursement_date || new Date().toISOString().split('T')[0],
+        disbursal_method: disbursalForm.method, disbursal_reference: disbursalForm.reference || null,
+        status: 'active', created_by: user.id,
+      })
+      if (insErr) throw insErr
+      const nuevoAi = { ...(disbursalItem.ai_analysis || {}), disbursed_at: new Date().toISOString(), disbursal_method: disbursalForm.method, disbursal_currency: cur, disbursal_reference: disbursalForm.reference || null, loan_code: loanCode }
+      await supabase.from('loan_applications').update({ status: 'disbursed', ai_analysis: nuevoAi }).eq('id', disbursalItem.id)
+      alert(`✅ Préstamo desembolsado.\nCódigo: ${loanCode}`)
+      setShowDisbursalModal(false); setDisbursalItem(null); setTab('loans'); load()
     } catch (err) { alert('❌ ' + err.message) }
     setDisbursalSaving(false)
   }
 
-  async function rejectApplication(item) {
-    if (isClient) return
-    if (!confirm(`¿Rechazar la solicitud ${item.application_code}?`)) return
-    try {
-      await supabase.from('loan_applications').update({ status: 'rejected', rejected_by: user.id, rejected_at: new Date().toISOString(), rejection_reason: 'Rechazada por el analista' }).eq('id', item.id)
-      load()
-    } catch (err) { alert(err.message) }
-  }
-
-  const tipoLabel = { weekly: 'Semanal', biweekly: 'Quincenal', monthly: 'Mensual' }
-  const TABS = [{ id: 'applications', label: 'Solicitudes' }, { id: 'loans', label: 'Préstamos Activos' }]
-  const methodOptions = [
-    { value: 'cash',     label: '💵 Efectivo'            },
-    { value: 'pix',      label: '⚡ PIX'                 },
-    { value: 'swift',    label: '🌐 SWIFT'               },
-    { value: 'transfer', label: '🏦 Transferencia Bancaria' },
-    { value: 'check',    label: '📝 Cheque'              },
-  ]
-
   return (
     <div className="space-y-5 animate-fade-in">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between flex-wrap gap-2">
         <div>
-          <h2 className="text-xl font-bold text-hpa-slate-9">Préstamos</h2>
-          <p className="text-xs text-hpa-slate-5 mt-0.5">{pagination.total || 0} registros{isClient ? ' propios' : ' en cartera'}</p>
+          <h2 className="text-xl font-bold text-hpa-slate-9">{isClient ? 'Mis Préstamos' : 'Préstamos'}</h2>
+          <p className="text-xs text-hpa-slate-5 mt-0.5">
+            {isClient ? 'Solicita préstamos y consulta el estado de tus solicitudes y cuotas' : 'Solicitudes y cartera de préstamos activos'}
+          </p>
         </div>
-        <button className="btn btn-primary" onClick={openNew}><Plus size={15} /> Nueva Solicitud</button>
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => setShowBankInfo(v => !v)}
+          >
+            <Building2 size={14} /> {showBankInfo ? 'Ocultar Datos Bancarios' : 'Ver Datos Bancarios'}
+          </button>
+          <a
+            href={buildLoanWhatsAppUrl({}, false)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn btn-ghost text-emerald-700"
+          >
+            <MessageCircle size={14} /> WhatsApp
+          </a>
+          <button className="btn btn-primary" onClick={openNew}>
+            <Plus size={15} /> {isClient ? 'Solicitar Préstamo' : 'Nueva Solicitud'}
+          </button>
+        </div>
       </div>
 
-      <div className="card p-0">
-        <div className="px-5 pt-4"><Tabs tabs={TABS} active={tab} onChange={t => { setTab(t); setPage(1) }} /></div>
-        <div className="p-4 border-b border-hpa-slate-2">
-          <select className="select w-48" value={status} onChange={e => { setStatus(e.target.value); setPage(1) }}>
-            <option value="">Todos los estados</option>
-            {tab === 'applications'
-              ? ['draft','submitted','in_review','approved','rejected','cancelled'].map(s => <option key={s} value={s}>{s}</option>)
-              : ['active','overdue','defaulted','paid','written_off'].map(s => <option key={s} value={s}>{s}</option>)
-            }
-          </select>
+      {showBankInfo && (
+        <div className="card p-4">
+          <BankTransferInfo companyId={companyId} />
         </div>
+      )}
+
+      <div className="flex items-center justify-between flex-wrap gap-3">
+        <Tabs
+          tabs={[
+            { id: 'applications', label: isClient ? 'Mis Solicitudes' : 'Solicitudes' },
+            { id: 'loans',        label: isClient ? 'Mis Préstamos'   : 'Préstamos'   },
+          ]}
+          active={tab}
+          onChange={(t) => { setTab(t); setPage(1); setStatus('') }}
+        />
+
+        <select
+          className="select w-44"
+          value={status}
+          onChange={(e) => { setStatus(e.target.value); setPage(1) }}
+        >
+          <option value="">Todos los estados</option>
+          {tab === 'applications' ? (
+            <>
+              <option value="submitted">Enviada</option>
+              <option value="in_review">En revisión</option>
+              <option value="approved">Aprobada</option>
+              <option value="disbursed">Desembolsada</option>
+              <option value="rejected">Rechazada</option>
+            </>
+          ) : (
+            <>
+              <option value="active">Activo</option>
+              <option value="overdue">Vencido / Mora</option>
+              <option value="paid">Pagado</option>
+              <option value="defaulted">Incumplido</option>
+              <option value="written_off">Castigado</option>
+            </>
+          )}
+        </select>
+      </div>
+
+      <div className="card p-0 overflow-hidden">
         <div className="table-wrapper">
           <table className="table">
             <thead>
-              <tr><th>Código</th><th>Cliente</th><th>Monto</th><th>Cuotas</th><th>Propósito</th><th>Estado</th><th>Fecha</th><th>Acciones</th></tr>
+              {tab === 'applications' ? (
+                <tr>
+                  <th>Solicitud</th>
+                  {!isClient && <th>Cliente</th>}
+                  <th>Tipo</th>
+                  <th>Monto</th>
+                  <th>Plazo</th>
+                  <th>Estado</th>
+                  <th>Pagaré</th>
+                  <th className="text-right">Acciones</th>
+                </tr>
+              ) : (
+                <tr>
+                  <th>Préstamo</th>
+                  {!isClient && <th>Cliente</th>}
+                  <th>Principal</th>
+                  <th>Cuota</th>
+                  <th>Saldo Total</th>
+                  <th>Estado</th>
+                  <th>Desembolso</th>
+                  <th className="text-right">Acciones</th>
+                </tr>
+              )}
             </thead>
             <tbody>
-              {(loading || (isClient && resolvingClient)) ? (
-                <tr><td colSpan={8} className="py-12 text-center"><Spinner size={20} className="mx-auto" /></td></tr>
+              {loading ? (
+                <tr>
+                  <td colSpan={8} className="py-12 text-center">
+                    <Spinner size={20} className="mx-auto" />
+                  </td>
+                </tr>
               ) : items.length === 0 ? (
-                <tr><td colSpan={8}><Empty icon={CreditCard} title="Sin registros" desc={isClient ? 'Aún no tienes préstamos o solicitudes registradas' : 'Registra la primera solicitud de préstamo'} /></td></tr>
-              ) : items.map(item => {
-                const ai = item.ai_analysis || {}
-                return (
-                  <tr key={item.id}>
-                    <td className="font-mono text-xs font-semibold text-hpa-700">{item.application_code || item.loan_code}</td>
-                    <td>
-                      <p className="font-medium">{item.clients?.first_name} {item.clients?.last_name}</p>
-                      <p className="text-xs text-hpa-slate-5">{item.clients?.phone_primary}</p>
-                    </td>
-                    <td>
-                      <p className="font-numeric font-semibold">{fmtCurrency(item.amount_requested || item.principal, item.currency)}</p>
-                      <p className="text-xs text-hpa-slate-5">{item.currency}</p>
-                    </td>
-                    <td>
-                      <p className="font-semibold">{ai.total_periods || '—'} cuotas</p>
-                      <p className="text-xs text-hpa-slate-5">{tipoLabel[ai.frequency] || '—'}</p>
-                    </td>
-                    <td className="max-w-xs truncate text-xs">{item.purpose || '—'}</td>
-                    <td>
-                      <StatusBadge status={item.status} />
-                      {item.status === 'approved' && ai.signed_pagare_url && (
-                        <div className="mt-1">
-                          {ai.pagare_confirmed
-                            ? <span className="badge badge-green text-2xs">Pagaré confirmado</span>
-                            : <span className="badge badge-amber text-2xs">Pagaré pend. confirmar</span>}
-                        </div>
+                <tr>
+                  <td colSpan={8}>
+                    <Empty
+                      icon={CreditCard}
+                      title={tab === 'applications' ? 'Sin solicitudes' : 'Sin préstamos'}
+                      desc={isClient ? 'Aún no tienes registros. Usa "Solicitar Préstamo" para comenzar.' : 'No hay registros para mostrar.'}
+                    />
+                  </td>
+                </tr>
+              ) : tab === 'applications' ? (
+                items.map((app) => {
+                  const ai = app.ai_analysis || {}
+                  const hasSigned = !!ai.signed_pagare_url
+                  const isConfirmed = !!ai.pagare_confirmed
+                  return (
+                    <tr key={app.id}>
+                      <td className="font-mono text-xs font-semibold">{app.application_code || '—'}</td>
+                      {!isClient && (
+                        <td>
+                          <p className="font-medium text-hpa-slate-9">
+                            {app.clients?.first_name} {app.clients?.last_name}
+                          </p>
+                          <p className="text-xs text-hpa-slate-5">{app.clients?.client_code}</p>
+                        </td>
                       )}
-                    </td>
-                    <td className="text-xs text-hpa-slate-5">{fmtDate(item.created_at)}</td>
-                    <td>
-                      {isClient ? (
-                        item.status === 'approved' ? (
-                          <div className="flex flex-col gap-1.5 items-start">
-                            <button
-                              className="btn btn-sm btn-ghost border border-amber-300 text-amber-700 hover:bg-amber-50"
-                              title="Descargar Pagaré Notarial"
-                              onClick={() => generarPagare(item)}
-                            >
-                              📄 Pagaré
-                            </button>
-                            <button
-                              className="btn btn-sm btn-ghost border border-blue-300 text-blue-700 hover:bg-blue-50"
-                              onClick={() => setShowBankInfo(true)}
-                            >
-                              🏦 ¿Dónde pagar?
-                            </button>
-                            {ai.signed_pagare_url ? (
-                              <span className="text-2xs text-hpa-slate-5">
-                                {ai.pagare_confirmed ? '✅ Pagaré confirmado por la empresa' : '⏳ Pagaré subido, esperando confirmación'}
-                              </span>
-                            ) : (
-                              <label className="btn btn-sm btn-ghost border border-hpa-slate-3 cursor-pointer">
-                                <Upload size={12} className="inline mr-1" />
-                                {uploadingPagareId === item.id ? 'Subiendo...' : 'Subir Pagaré Firmado'}
-                                <input type="file" className="hidden" accept="image/*,.pdf"
-                                  disabled={uploadingPagareId === item.id}
-                                  onChange={e => uploadSignedPagare(item, e.target.files[0])} />
-                              </label>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="text-xs text-hpa-slate-4">—</span>
-                        )
-                      ) : (
-                        <div className="flex gap-1 items-center flex-wrap">
-                          {(item.status === 'submitted' || item.status === 'in_review') && (
-                            <>
-                              <button className="btn btn-ghost btn-sm btn-icon" title="Editar" onClick={() => openEdit(item)}><Edit2 size={13} /></button>
-                              <button className="btn btn-ghost btn-sm btn-icon text-emerald-600" title="Aprobar" onClick={() => openApprove(item)}><CheckSquare size={13} /></button>
-                              <button className="btn btn-ghost btn-sm btn-icon text-red-500" title="Rechazar" onClick={() => rejectApplication(item)}><XSquare size={13} /></button>
-                            </>
+                      <td className="capitalize">{app.type}</td>
+                      <td className="font-numeric font-semibold">
+                        {fmtCurrency(app.approved_amount || app.amount_requested, app.currency)}
+                      </td>
+                      <td>{app.approved_term || app.term_months} m</td>
+                      <td><StatusBadge status={app.status} /></td>
+                      <td>
+                        <div className="flex flex-col gap-1 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => generarPagare(app)}
+                            className="text-left text-blue-700 hover:underline font-medium"
+                          >
+                            Ver / Imprimir Pagaré
+                          </button>
+                          {isConfirmed ? (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
+                              <FileCheck2 size={12} /> Confirmado
+                            </span>
+                          ) : hasSigned ? (
+                            <span className="text-amber-700 font-medium">Subido (Pendiente)</span>
+                          ) : (
+                            <span className="text-hpa-slate-4">Sin firmar</span>
                           )}
-                          {item.status === 'approved' && (
+                        </div>
+                      </td>
+                      <td className="text-right">
+                        <div className="inline-flex items-center gap-1 flex-wrap justify-end">
+                          <a
+                            href={buildLoanWhatsAppUrl(app, false)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="btn btn-ghost btn-sm btn-icon text-emerald-600"
+                            title="WhatsApp"
+                          >
+                            <MessageCircle size={13} />
+                          </a>
+                          <label className="btn btn-ghost btn-sm cursor-pointer" title="Subir pagaré firmado">
+                            <Upload size={12} />
+                            <span>{uploadingPagareId === app.id ? '...' : 'Firmado'}</span>
+                            <input
+                              type="file"
+                              accept=".pdf,.png,.jpg,.jpeg,.webp"
+                              className="hidden"
+                              onChange={(e) => {
+                                if (e.target.files?.[0]) uploadSignedPagare(app, e.target.files[0])
+                              }}
+                            />
+                          </label>
+                          {!isClient && (
                             <>
-                              <button
-                                className="btn btn-sm btn-ghost border border-amber-300 text-amber-700 hover:bg-amber-50"
-                                title="Generar Pagaré Notarial"
-                                onClick={() => generarPagare(item)}
-                              >
-                                📄 Pagaré
-                              </button>
-                              {ai.signed_pagare_url && !ai.pagare_confirmed && (
-                                <>
-                                  <a href={ai.signed_pagare_url} target="_blank" rel="noreferrer"
-                                    className="btn btn-sm btn-ghost border border-blue-300 text-blue-700 hover:bg-blue-50">
-                                    Ver Pagaré Firmado
-                                  </a>
-                                  <button
-                                    className="btn btn-sm text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100"
-                                    disabled={confirmingPagareId === item.id}
-                                    onClick={() => confirmSignedPagare(item)}
-                                  >
-                                    <FileCheck2 size={13} /><span className="ml-1 text-xs font-semibold">
-                                      {confirmingPagareId === item.id ? 'Confirmando...' : 'Confirmar Pagaré'}
-                                    </span>
-                                  </button>
-                                </>
+                              {hasSigned && !isConfirmed && (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm text-emerald-700"
+                                  onClick={() => confirmSignedPagare(app)}
+                                  disabled={confirmingPagareId === app.id}
+                                >
+                                  {confirmingPagareId === app.id ? '...' : 'Confirmar Pagaré'}
+                                </button>
                               )}
-                              <button className="btn btn-sm text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100" onClick={() => openDisbursal(item)}>
-                                <DollarSign size={13} /><span className="ml-1 text-xs font-semibold">Desembolsar</span>
+                              {['submitted', 'in_review'].includes(app.status) && (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm text-emerald-700"
+                                  onClick={() => openApprove(app)}
+                                  title="Aprobar"
+                                >
+                                  <CheckSquare size={13} />
+                                </button>
+                              )}
+                              {app.status === 'approved' && (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-sm"
+                                  onClick={() => openDisbursal(app)}
+                                >
+                                  Desembolsar
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm btn-icon"
+                                onClick={() => openEdit(app)}
+                                title="Editar"
+                              >
+                                <Edit2 size={13} />
                               </button>
-                              <button className="btn btn-ghost btn-sm btn-icon" onClick={() => openEdit(item)}><Edit2 size={13} /></button>
                             </>
                           )}
-                          {tab === 'loans' && (
-                            <button className="btn btn-ghost btn-sm btn-icon" onClick={() => openEdit(item)}><Edit2 size={13} /></button>
-                          )}
                         </div>
-                      )}
+                      </td>
+                    </tr>
+                  )
+                })
+              ) : (
+                items.map((ln) => (
+                  <tr key={ln.id}>
+                    <td className="font-mono text-xs font-semibold">{ln.loan_code}</td>
+                    {!isClient && (
+                      <td>
+                        <p className="font-medium text-hpa-slate-9">
+                          {ln.clients?.first_name} {ln.clients?.last_name}
+                        </p>
+                        <p className="text-xs text-hpa-slate-5">{ln.clients?.client_code}</p>
+                      </td>
+                    )}
+                    <td className="font-numeric">{fmtCurrency(ln.principal_amount, ln.currency)}</td>
+                    <td className="font-numeric">{fmtCurrency(ln.installment_amount, ln.currency)}</td>
+                    <td className="font-numeric font-semibold">{fmtCurrency(ln.balance_total, ln.currency)}</td>
+                    <td><StatusBadge status={ln.status} /></td>
+                    <td className="text-xs text-hpa-slate-5">{fmtDate(ln.disbursed_at || ln.created_at)}</td>
+                    <td className="text-right">
+                      <div className="inline-flex items-center gap-1">
+                        <a
+                          href={buildLoanWhatsAppUrl(ln, true)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-ghost btn-sm btn-icon text-emerald-600"
+                          title="WhatsApp"
+                        >
+                          <MessageCircle size={13} />
+                        </a>
+                        {!isClient && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm btn-icon"
+                            onClick={() => openEdit(ln)}
+                            title="Editar estado"
+                          >
+                            <Edit2 size={13} />
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
-                )
-              })}
+                ))
+              )}
             </tbody>
           </table>
         </div>
         <Pagination page={page} pages={pagination.pages} total={pagination.total} limit={20} onChange={setPage} />
       </div>
 
-      {/* MODAL NUEVA / EDITAR SOLICITUD */}
-      <Modal open={showModal} onClose={() => { setShowModal(false); setSelected(null) }}
-        title={selected ? 'Editar Solicitud' : 'Nueva Solicitud de Préstamo'} size="xl"
+      {/* Modal Nueva / Editar Solicitud */}
+      <Modal
+        open={showModal}
+        onClose={() => setShowModal(false)}
+        title={selected ? 'Editar Solicitud' : isClient ? 'Solicitar Préstamo' : 'Nueva Solicitud de Préstamo'}
+        size="lg"
         footer={
           <>
-            <button className="btn btn-ghost" onClick={() => { setShowModal(false); setSelected(null) }}>Cancelar</button>
-            <button className="btn btn-primary" onClick={save} disabled={saving || !!analisis.error}>
-              {saving ? <Spinner size={14} /> : selected ? 'Guardar Cambios' : 'Registrar Solicitud'}
+            <button type="button" className="btn btn-ghost" onClick={() => setShowModal(false)}>Cancelar</button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={save}
+              disabled={saving || !!analisis.error}
+            >
+              {saving ? <Spinner size={14} /> : selected ? 'Guardar Cambios' : 'Enviar Solicitud'}
             </button>
           </>
-        }>
-        {analisis.error && <div className="mb-4 p-3 bg-red-50 border border-red-200 text-red-700 text-xs font-bold flex gap-2 items-start rounded-lg"><ShieldAlert size={16} className="flex-shrink-0 mt-0.5" />{analisis.error}</div>}
-        {analisis.warning && <div className="mb-4 p-3 bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold flex gap-2 items-start rounded-lg"><ShieldAlert size={16} className="flex-shrink-0 mt-0.5" />{analisis.warning}</div>}
-        <div className="space-y-5">
-          <div>
-            <p className="form-section-title">Datos del Solicitante</p>
-            <div className="form-row">
-              {!isClient && (
-                <Field label="Cliente" required>
-                  <select className="select" value={form.client_id || ''} onChange={e => fc('client_id', e.target.value)} disabled={!!selected}>
-                    <option value="">Seleccionar cliente...</option>
-                    {clients.map(c => <option key={c.id} value={c.id}>{c.first_name} {c.last_name} — {c.client_code}</option>)}
-                  </select>
-                </Field>
-              )}
-              <Field label="Tipo de Préstamo" required>
-                <select className="select" value={form.type || 'personal'} onChange={e => fc('type', e.target.value)}>
-                  <option value="personal">Personal (Corto Plazo)</option>
-                  <option value="commercial">Comercial (Corto Plazo)</option>
-                  <option value="business">💼 Préstamo Emprende</option>
-                  <option value="vehicle">🚗 Vehículo</option>
-                  <option value="mortgage">🏠 Terreno / Propiedad</option>
-                </select>
-              </Field>
-            </div>
-            {!selected && (
-              <div className="mt-3">
-                <Field label="Documento de Identificación">
-                  <div className="flex gap-3 items-center">
-                    <label className="btn btn-ghost btn-sm border border-dashed border-hpa-slate-3 cursor-pointer">
-                      <Upload size={13} className="inline mr-1" />
-                      {uploading ? 'Subiendo...' : idDocUrl ? 'Cambiar documento' : 'Subir Cédula / Pasaporte'}
-                      <input type="file" className="hidden" accept="image/*,.pdf" onChange={e => uploadIdDoc(e.target.files[0])} disabled={uploading} />
-                    </label>
-                    {idDocUrl && <span className="text-xs text-emerald-600 font-semibold flex items-center gap-1"><CheckCircle2 size={12} /> Cargado ✓</span>}
-                  </div>
-                </Field>
-              </div>
-            )}
+        }
+      >
+        <div className="space-y-4">
+          {!isClient && (
+            <Field label="Cliente" required>
+              <select className="select" value={form.client_id || ''} onChange={(e) => fc('client_id', e.target.value)}>
+                <option value="">Seleccionar cliente...</option>
+                {clients.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.first_name} {c.last_name} ({c.client_code})
+                  </option>
+                ))}
+              </select>
+            </Field>
+          )}
+
+          <div className="form-row">
+            <Field label="Tipo de Préstamo">
+              <select className="select" value={form.type || 'personal'} onChange={(e) => fc('type', e.target.value)}>
+                <option value="personal">Personal</option>
+                <option value="commercial">Comercial / PyME</option>
+                <option value="emergency">Emergencia</option>
+              </select>
+            </Field>
+            <Field label="Moneda">
+              <select className="select" value={form.currency || 'DOP'} onChange={(e) => fc('currency', e.target.value)}>
+                {Object.entries(CURRENCIES).map(([code, meta]) => (
+                  <option key={code} value={code}>
+                    {meta.flag} {code} — {meta.label}
+                  </option>
+                ))}
+              </select>
+            </Field>
           </div>
-          <div>
-            <p className="form-section-title">Condiciones del Préstamo</p>
-            <div className="grid grid-cols-4 gap-3">
-              <Field label="Moneda" required>
-                <select className="select" value={form.currency || 'DOP'} onChange={e => fc('currency', e.target.value)}>
-                  {Object.entries(CURRENCIES).map(([k, v]) => <option key={k} value={k}>{v.flag} {k} — {v.label}</option>)}
-                </select>
-              </Field>
-              <Field label="Monto Solicitado" required>
-                <input className="input" type="number" placeholder="0.00" value={form.amount_requested || ''} onChange={e => fc('amount_requested', e.target.value)} />
-              </Field>
-              <Field label="Tasa Mensual (%)" required>
-                <input className="input" type="number" step="0.5" placeholder="10" value={form.rate_monthly || ''} onChange={e => fc('rate_monthly', e.target.value)} />
-              </Field>
-              <Field label="Frecuencia de Pago" required>
-                <select className="select" value={form.frequency || 'monthly'} onChange={e => { fc('frequency', e.target.value); fc('cuotas_manual', '') }}>
-                  <option value="weekly">Semanal</option>
-                  <option value="biweekly">Quincenal</option>
-                  <option value="monthly">Mensual</option>
-                </select>
-              </Field>
-            </div>
-            <div className="grid grid-cols-3 gap-3 mt-3">
-              <Field label="Plazo (meses)" required>
-                <input className="input" type="number" step="0.5" placeholder="2.5 o 3" value={form.term_months || ''} onChange={e => { fc('term_months', e.target.value); fc('cuotas_manual', '') }} />
-              </Field>
-              <Field label={`Número de Cuotas${analisis.totalCuotas ? ` (sugerido: ${analisis.totalCuotas})` : ''}`}>
-                <input className="input" type="number" min="1" step="1" placeholder={`Sugerido: ${analisis.totalCuotas || '—'}`} value={form.cuotas_manual || ''} onChange={e => fc('cuotas_manual', e.target.value)} />
-              </Field>
-              <Field label="Ingreso Mensual Neto" required>
-                <input className="input" type="number" placeholder="0.00" value={form.monthly_income || ''} onChange={e => fc('monthly_income', e.target.value)} />
-              </Field>
-            </div>
-            <div className="mt-3">
-              <Field label="Propósito del préstamo" required>
-                <input className="input" placeholder="Ej: Capital de trabajo, compra de equipo..." value={form.purpose || ''} onChange={e => fc('purpose', e.target.value)} />
-              </Field>
-            </div>
+
+          <div className="form-row">
+            <Field label="Monto Solicitado" required>
+              <input
+                type="number"
+                className="input"
+                value={form.amount_requested || ''}
+                onChange={(e) => fc('amount_requested', e.target.value)}
+              />
+            </Field>
+            <Field label="Ingreso Mensual Neto" required>
+              <input
+                type="number"
+                className="input"
+                value={form.monthly_income || ''}
+                onChange={(e) => fc('monthly_income', e.target.value)}
+              />
+            </Field>
           </div>
-          {analisis.cuotas.length > 0 && (
-            <div className="bg-hpa-slate-1 rounded-xl p-4 border border-hpa-slate-3 space-y-3">
-              <div className="flex justify-between items-center">
-                <div className="flex items-center gap-2">
-                  <Calculator size={14} className="text-hpa-700" />
-                  <p className="text-xs font-bold text-hpa-slate-7">Simulador — {tipoLabel[form.frequency]} · {analisis.totalCuotas} cuotas · {fmtCurrency(analisis.montoCuota, form.currency)} c/u</p>
-                </div>
-                <button type="button" className="text-xs text-hpa-700 font-semibold underline" onClick={() => setShowSchedule(!showSchedule)}>
-                  {showSchedule ? 'Ocultar' : 'Ver cronograma'}
+
+          <div className="form-row">
+            <Field label="Plazo (Meses)" required>
+              <input
+                type="number"
+                step="0.5"
+                className="input"
+                value={form.term_months || 3}
+                onChange={(e) => fc('term_months', e.target.value)}
+              />
+            </Field>
+            <Field label="Frecuencia de Pago">
+              <select className="select" value={form.frequency || 'monthly'} onChange={(e) => fc('frequency', e.target.value)}>
+                <option value="monthly">Mensual</option>
+                <option value="biweekly">Quincenal</option>
+                <option value="weekly">Semanal</option>
+              </select>
+            </Field>
+          </div>
+
+          <div className="form-row">
+            <Field label="Tasa Mensual (%)">
+              <input
+                type="number"
+                step="0.1"
+                className="input"
+                value={form.rate_monthly || 10}
+                onChange={(e) => fc('rate_monthly', e.target.value)}
+              />
+            </Field>
+            <Field label="Cuotas Manuales (Opcional)">
+              <input
+                type="number"
+                className="input"
+                placeholder="Auto"
+                value={form.cuotas_manual || ''}
+                onChange={(e) => fc('cuotas_manual', e.target.value)}
+              />
+            </Field>
+          </div>
+
+          <Field label="Propósito del Préstamo" required>
+            <input
+              type="text"
+              className="input"
+              value={form.purpose || ''}
+              onChange={(e) => fc('purpose', e.target.value)}
+            />
+          </Field>
+
+          <Field label="Documento de Identidad (Opcional)">
+            <input
+              type="file"
+              accept=".pdf,.png,.jpg,.jpeg,.webp"
+              onChange={(e) => e.target.files?.[0] && uploadIdDoc(e.target.files[0])}
+            />
+            {uploading && <p className="text-xs text-hpa-slate-5 mt-1">Subiendo documento...</p>}
+            {idDocUrl && <p className="text-xs text-emerald-700 mt-1">Documento cargado correctamente.</p>}
+          </Field>
+
+          {analisis.error && (
+            <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs flex items-center gap-2">
+              <ShieldAlert size={15} /> {analisis.error}
+            </div>
+          )}
+          {analisis.warning && (
+            <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs">
+              {analisis.warning}
+            </div>
+          )}
+
+          {analisis.totalCuotas > 0 && (
+            <div className="p-3.5 rounded-xl bg-hpa-slate-1 border border-hpa-slate-2 space-y-2 text-xs">
+              <div className="flex items-center justify-between font-semibold text-hpa-slate-9">
+                <span className="inline-flex items-center gap-1.5">
+                  <Calculator size={14} /> Simulación ({analisis.totalCuotas} cuotas)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowSchedule(s => !s)}
+                  className="text-blue-700 hover:underline"
+                >
+                  {showSchedule ? 'Ocultar cronograma' : 'Ver cronograma'}
                 </button>
               </div>
-              <div className="grid grid-cols-4 gap-2 text-center bg-white p-3 rounded-lg border border-hpa-slate-2 text-xs">
-                <div><p className="text-hpa-slate-5">Cuota</p><p className="font-bold text-hpa-700 font-numeric">{fmtCurrency(analisis.montoCuota, form.currency)}</p></div>
-                <div><p className="text-hpa-slate-5">Interés Total</p><p className="font-bold text-amber-600 font-numeric">{fmtCurrency(analisis.totalInteres, form.currency)}</p></div>
-                <div><p className="text-hpa-slate-5">Total a Pagar</p><p className="font-bold text-hpa-slate-9 font-numeric">{fmtCurrency(analisis.totalPagar, form.currency)}</p></div>
-                <div><p className="text-hpa-slate-5">Capital</p><p className="font-bold text-emerald-600 font-numeric">{fmtCurrency(form.amount_requested || 0, form.currency)}</p></div>
+              <div className="grid grid-cols-3 gap-2 pt-1">
+                <div>
+                  <span className="text-hpa-slate-5 block">Cuota estimada</span>
+                  <strong className="text-hpa-slate-9">{fmtCurrency(analisis.montoCuota, form.currency)}</strong>
+                </div>
+                <div>
+                  <span className="text-hpa-slate-5 block">Interés total</span>
+                  <strong className="text-hpa-slate-9">{fmtCurrency(analisis.totalInteres, form.currency)}</strong>
+                </div>
+                <div>
+                  <span className="text-hpa-slate-5 block">Total a pagar</span>
+                  <strong className="text-hpa-slate-9">{fmtCurrency(analisis.totalPagar, form.currency)}</strong>
+                </div>
               </div>
               {showSchedule && (
-                <div className="max-h-52 overflow-y-auto bg-white rounded-lg border border-hpa-slate-2">
-                  <table className="table text-[11px] w-full">
-                    <thead><tr><th>#</th><th>Fecha</th><th>Cuota</th><th>Capital</th><th>Interés</th><th>Balance</th></tr></thead>
-                    <tbody>
-                      {analisis.cuotas.map(c => (
-                        <tr key={c.num}>
-                          <td>{c.num}</td>
-                          <td className="font-medium text-hpa-700">{c.fechaVenc}</td>
-                          <td className="font-semibold">{fmtCurrency(c.monto, form.currency)}</td>
-                          <td className="text-hpa-slate-5">{fmtCurrency(c.principal, form.currency)}</td>
-                          <td className="text-amber-600">{fmtCurrency(c.interes, form.currency)}</td>
-                          <td className="text-hpa-slate-5">{fmtCurrency(c.saldoRestante, form.currency)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                <div className="max-h-40 overflow-y-auto border-t pt-2 mt-2 space-y-1">
+                  {analisis.cuotas.map((c) => (
+                    <div key={c.num} className="flex justify-between text-[11px] text-hpa-slate-7">
+                      <span>{c.label} ({c.fechaVenc})</span>
+                      <span>{fmtCurrency(c.monto, form.currency)}</span>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
           )}
-          <Field label="Notas del Analista">
-            <textarea className="input h-16 resize-none" placeholder="Observaciones, condiciones especiales..." value={form.analyst_notes || ''} onChange={e => fc('analyst_notes', e.target.value)} />
-          </Field>
         </div>
       </Modal>
 
-      {/* MODAL APROBACIÓN */}
-      {!isClient && (
-      <Modal open={showApproveModal} onClose={() => { setShowApproveModal(false); setApproveItem(null) }}
-        title="✅ Aprobar Solicitud" size="lg"
+      {/* Modal Aprobar Solicitud */}
+      <Modal
+        open={showApproveModal}
+        onClose={() => setShowApproveModal(false)}
+        title={`Aprobar Solicitud ${approveItem?.application_code || ''}`}
         footer={
           <>
-            <button className="btn btn-ghost" onClick={() => { setShowApproveModal(false); setApproveItem(null) }}>Cancelar</button>
-            <button className="btn btn-gold" onClick={approveApplication} disabled={approveSaving}>
-              {approveSaving ? <Spinner size={14} /> : '✅ Aprobar Solicitud'}
+            <button type="button" className="btn btn-ghost" onClick={() => setShowApproveModal(false)}>Cancelar</button>
+            <button type="button" className="btn btn-primary" onClick={confirmApproval} disabled={approveSaving}>
+              {approveSaving ? <Spinner size={14} /> : 'Confirmar Aprobación'}
             </button>
           </>
-        }>
-        {approveItem && (
-          <div className="space-y-4">
-            <div className="p-3 bg-hpa-slate-1 rounded-lg">
-              <p className="font-semibold">{approveItem.clients?.first_name} {approveItem.clients?.last_name}</p>
-              <p className="text-xs text-hpa-slate-5">{approveItem.application_code} · {approveItem.purpose}</p>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <Field label="Moneda">
-                <select className="select" value={approveForm.currency || 'DOP'} onChange={e => afc('currency', e.target.value)}>
-                  {Object.entries(CURRENCIES).map(([k, v]) => <option key={k} value={k}>{v.flag} {k}</option>)}
-                </select>
-              </Field>
-              <Field label="Monto Aprobado" required>
-                <input className="input" type="number" value={approveForm.approved_amount || ''} onChange={e => afc('approved_amount', e.target.value)} />
-              </Field>
-            </div>
-            <div className="grid grid-cols-3 gap-3">
-              <Field label="Tasa Mensual (%)" required>
-                <input className="input" type="number" step="0.5" value={approveForm.approved_rate || ''} onChange={e => afc('approved_rate', e.target.value)} />
-              </Field>
-              <Field label="Plazo (meses)">
-                <input className="input" type="number" step="0.5" value={approveForm.approved_term || ''} onChange={e => { afc('approved_term', e.target.value); afc('cuotas_manual', '') }} />
-              </Field>
-              <Field label="Frecuencia">
-                <select className="select" value={approveForm.frequency || 'monthly'} onChange={e => { afc('frequency', e.target.value); afc('cuotas_manual', '') }}>
-                  <option value="weekly">Semanal</option>
-                  <option value="biweekly">Quincenal</option>
-                  <option value="monthly">Mensual</option>
-                </select>
-              </Field>
-            </div>
-            <Field label={`Número de Cuotas (sugerido: ${approveAnalisis.totalCuotas || '—'})`}>
-              <input className="input" type="number" min="1" step="1" placeholder={`Sugerido: ${approveAnalisis.totalCuotas || '—'}`} value={approveForm.cuotas_manual || ''} onChange={e => afc('cuotas_manual', e.target.value)} />
+        }
+      >
+        <div className="space-y-3">
+          <div className="form-row">
+            <Field label="Monto Aprobado">
+              <input
+                type="number"
+                className="input"
+                value={approveForm.approved_amount || ''}
+                onChange={(e) => afc('approved_amount', e.target.value)}
+              />
             </Field>
-            <Field label="Condiciones especiales">
-              <textarea className="input h-16 resize-none" value={approveForm.conditions || ''} onChange={e => afc('conditions', e.target.value)} placeholder="Garantías, condiciones adicionales..." />
+            <Field label="Tasa Mensual (%)">
+              <input
+                type="number"
+                step="0.1"
+                className="input"
+                value={approveForm.approved_rate || ''}
+                onChange={(e) => afc('approved_rate', e.target.value)}
+              />
             </Field>
-            {approveAnalisis.cuotas.length > 0 && (
-              <div className="bg-emerald-50 rounded-xl p-4 border border-emerald-200">
-                <div className="grid grid-cols-3 gap-3 text-center text-xs mb-3">
-                  <div><p className="text-emerald-700">Cuota</p><p className="font-bold text-emerald-900">{fmtCurrency(approveAnalisis.montoCuota, approveForm.currency)}</p></div>
-                  <div><p className="text-emerald-700">Interés Total</p><p className="font-bold text-emerald-900">{fmtCurrency(approveAnalisis.totalInteres, approveForm.currency)}</p></div>
-                  <div><p className="text-emerald-700">Total a Pagar</p><p className="font-bold text-emerald-900">{fmtCurrency(approveAnalisis.totalPagar, approveForm.currency)}</p></div>
-                </div>
-                <div className="max-h-36 overflow-y-auto">
-                  <table className="table text-[11px] w-full">
-                    <thead><tr><th>#</th><th>Fecha</th><th>Cuota</th><th>Balance</th></tr></thead>
-                    <tbody>
-                      {approveAnalisis.cuotas.map(c => (
-                        <tr key={c.num}>
-                          <td>{c.num}</td>
-                          <td className="font-medium text-hpa-700">{c.fechaVenc}</td>
-                          <td className="font-semibold">{fmtCurrency(c.monto, approveForm.currency)}</td>
-                          <td className="text-hpa-slate-5">{fmtCurrency(c.saldoRestante, approveForm.currency)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
           </div>
-        )}
+          <div className="form-row">
+            <Field label="Plazo (Meses)">
+              <input
+                type="number"
+                step="0.5"
+                className="input"
+                value={approveForm.approved_term || ''}
+                onChange={(e) => afc('approved_term', e.target.value)}
+              />
+            </Field>
+            <Field label="Frecuencia">
+              <select className="select" value={approveForm.frequency || 'monthly'} onChange={(e) => afc('frequency', e.target.value)}>
+                <option value="monthly">Mensual</option>
+                <option value="biweekly">Quincenal</option>
+                <option value="weekly">Semanal</option>
+              </select>
+            </Field>
+          </div>
+          <Field label="Condiciones / Observaciones">
+            <input
+              type="text"
+              className="input"
+              value={approveForm.conditions || ''}
+              onChange={(e) => afc('conditions', e.target.value)}
+            />
+          </Field>
+          {approveAnalisis.totalCuotas > 0 && (
+            <p className="text-xs text-hpa-slate-6">
+              Cuota calculada: <strong>{fmtCurrency(approveAnalisis.montoCuota, approveForm.currency)}</strong> ({approveAnalisis.totalCuotas} cuotas)
+            </p>
+          )}
+        </div>
       </Modal>
-      )}
 
-      {/* MODAL DESEMBOLSO */}
-      {!isClient && (
-      <Modal open={showDisbursalModal} onClose={() => { setShowDisbursalModal(false); setDisbursalItem(null) }}
-        title="💰 Desembolsar Préstamo" size="lg"
+      {/* Modal Desembolsar Préstamo */}
+      <Modal
+        open={showDisbursalModal}
+        onClose={() => setShowDisbursalModal(false)}
+        title={`Desembolsar ${disbursalItem?.application_code || ''}`}
         footer={
           <>
-            <button className="btn btn-ghost" onClick={() => { setShowDisbursalModal(false); setDisbursalItem(null) }}>Cancelar</button>
-            <button className="btn btn-gold" onClick={executeDisbursal} disabled={disbursalSaving}>
-              {disbursalSaving ? <Spinner size={14} /> : '💰 Confirmar Desembolso'}
+            <button type="button" className="btn btn-ghost" onClick={() => setShowDisbursalModal(false)}>Cancelar</button>
+            <button type="button" className="btn btn-primary" onClick={confirmDisbursal} disabled={disbursalSaving}>
+              {disbursalSaving ? <Spinner size={14} /> : 'Confirmar Desembolso'}
             </button>
           </>
-        }>
-        {disbursalItem && (
-          <div className="space-y-4">
-            {disbursalItem.ai_analysis && !disbursalItem.ai_analysis.pagare_confirmed && (
-              <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg flex items-start gap-2">
-                <ShieldAlert size={14} className="text-amber-600 flex-shrink-0 mt-0.5" />
-                <p className="text-xs text-amber-800">El pagaré firmado de este cliente aún no ha sido confirmado. Verifica antes de desembolsar.</p>
-              </div>
-            )}
-            <div className="p-4 bg-hpa-slate-1 rounded-xl">
-              <p className="font-bold text-hpa-slate-9">{disbursalItem.clients?.first_name} {disbursalItem.clients?.last_name}</p>
-              <p className="text-xs text-hpa-slate-5 mb-3">{disbursalItem.application_code} · {disbursalItem.purpose}</p>
-              <div className="grid grid-cols-3 gap-3 text-center text-xs">
-                <div><p className="text-hpa-slate-5">Monto Aprobado</p><p className="font-bold text-hpa-slate-9 font-numeric text-sm">{fmtCurrency(disbursalItem.approved_amount || disbursalItem.amount_requested, disbursalItem.currency)}</p></div>
-                <div><p className="text-hpa-slate-5">Cuotas</p><p className="font-bold text-hpa-slate-9">{disbursalItem.ai_analysis?.total_periods || '—'}</p></div>
-                <div><p className="text-hpa-slate-5">Frecuencia</p><p className="font-bold text-hpa-slate-9">{tipoLabel[disbursalItem.ai_analysis?.frequency] || '—'}</p></div>
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <Field label="Fecha de Desembolso" required>
-                <input className="input" type="date" value={disbursalForm.disbursement_date || ''} onChange={e => dfc('disbursement_date', e.target.value)} />
-              </Field>
-              <Field label="Moneda del Desembolso">
-                <select className="select" value={disbursalForm.currency || 'DOP'} onChange={e => dfc('currency', e.target.value)}>
-                  {Object.entries(CURRENCIES).map(([k, v]) => <option key={k} value={k}>{v.flag} {k} — {v.label}</option>)}
-                </select>
-              </Field>
-            </div>
-            <Field label="Método de Desembolso" required>
-              <div className="grid grid-cols-2 gap-2">
-                {methodOptions.map(m => (
-                  <div key={m.value}
-                    className={`p-3 rounded-lg border-2 cursor-pointer text-sm font-medium transition-all ${disbursalForm.method === m.value ? 'border-hpa-700 bg-hpa-700/5 text-hpa-700' : 'border-hpa-slate-2 hover:border-hpa-slate-3'}`}
-                    onClick={() => dfc('method', m.value)}>
-                    {m.label}
-                  </div>
+        }
+      >
+        <div className="space-y-3">
+          <Field label="Método de Desembolso">
+            <select className="select" value={disbursalForm.method || 'cash'} onChange={(e) => dfc('method', e.target.value)}>
+              <option value="cash">Efectivo / Caja</option>
+              <option value="transfer">Transferencia Bancaria</option>
+              <option value="check">Cheque</option>
+            </select>
+          </Field>
+          {disbursalForm.method === 'transfer' && (
+            <Field label="Cuenta Bancaria">
+              <select className="select" value={disbursalForm.bank_account_id || ''} onChange={(e) => dfc('bank_account_id', e.target.value)}>
+                <option value="">Seleccionar cuenta...</option>
+                {bankAccounts.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.label || b.bank_name} — {b.account_number} ({b.currency})
+                  </option>
                 ))}
-              </div>
+              </select>
             </Field>
-            {disbursalForm.method !== 'cash' && (
-              <Field label="Cuenta Bancaria de Origen">
-                {bankAccounts.length === 0
-                  ? <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800">⚠️ No hay cuentas bancarias registradas.</div>
-                  : <div className="space-y-2">
-                      {bankAccounts.map(acc => (
-                        <div key={acc.id}
-                          className={`p-3 rounded-lg border-2 cursor-pointer transition-all ${disbursalForm.bank_account_id === acc.id ? 'border-hpa-700 bg-hpa-700/5' : 'border-hpa-slate-2 hover:border-hpa-slate-3'}`}
-                          onClick={() => dfc('bank_account_id', acc.id)}>
-                          <div className="flex items-center justify-between">
-                            <div>
-                              <p className="text-xs font-bold text-hpa-slate-9">{acc.label}</p>
-                              <p className="text-xs text-hpa-slate-5">{acc.bank_name} · {acc.account_number}</p>
-                            </div>
-                            <span className="badge badge-blue">{acc.currency}</span>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                }
-              </Field>
-            )}
-            <div className="grid grid-cols-2 gap-3">
-              <Field label="Referencia / Número de Operación">
-                <input className="input" placeholder="Ej: TRF-20260712..." value={disbursalForm.reference || ''} onChange={e => dfc('reference', e.target.value)} />
-              </Field>
-              <Field label="Notas">
-                <input className="input" placeholder="Observaciones opcionales..." value={disbursalForm.notes || ''} onChange={e => dfc('notes', e.target.value)} />
-              </Field>
-            </div>
-            {disbursalForm.method === 'cash' && (
-              <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg flex items-start gap-2">
-                <Building2 size={14} className="text-blue-600 flex-shrink-0 mt-0.5" />
-                <p className="text-xs text-blue-800">El desembolso en efectivo se registrará automáticamente como egreso en la caja activa.</p>
-              </div>
-            )}
+          )}
+          <div className="form-row">
+            <Field label="Fecha de Desembolso">
+              <input
+                type="date"
+                className="input"
+                value={disbursalForm.disbursement_date || ''}
+                onChange={(e) => dfc('disbursement_date', e.target.value)}
+              />
+            </Field>
+            <Field label="Referencia / Comprobante">
+              <input
+                type="text"
+                className="input"
+                value={disbursalForm.reference || ''}
+                onChange={(e) => dfc('reference', e.target.value)}
+              />
+            </Field>
           </div>
-        )}
+        </div>
       </Modal>
-      )}
-
-      {/* MODAL — DÓNDE PAGAR (cliente) */}
-      {isClient && (
-      <Modal open={showBankInfo} onClose={() => setShowBankInfo(false)} title="Cuentas para tu pago" size="md"
-        footer={<button className="btn btn-ghost" onClick={() => setShowBankInfo(false)}>Cerrar</button>}>
-        <BankTransferInfo companyId={companyId} defaultCountry="DO" />
-        <p className="text-xs text-hpa-slate-5 mt-3">Después de transferir, envía el comprobante a soporte para que se aplique el pago a tu cuota.</p>
-      </Modal>
-      )}
     </div>
   )
 }
