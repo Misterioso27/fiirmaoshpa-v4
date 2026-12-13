@@ -19,10 +19,12 @@ import Simulator   from '@/pages/Simulator'
 import Cartera     from '@/pages/Cartera'
 import Import      from '@/pages/Import'
 import Advertising from '@/pages/Advertising'
+
 function Guard({ children }) {
   const { user } = useAuthStore()
   return user ? children : <Navigate to="/login" replace />
 }
+
 export default function App() {
   return (
     <BrowserRouter>
@@ -45,7 +47,7 @@ export default function App() {
           <Route path="settings"    element={<PermissionGuard module="settings" staffOnly><Settings /></PermissionGuard>} />
           <Route path="cartera"     element={<PermissionGuard module="cartera" staffOnly><Cartera /></PermissionGuard>} />
           <Route path="import"      element={<PermissionGuard module="import" staffOnly><Import /></PermissionGuard>} />
-          <Route path="advertising" element={<PermissionGuard module="advertising" staffOnly><Advertising /></PermissionGuard>} />
+          <Route path="advertising" element={<PermissionGuard module="advertising"><Advertising /></PermissionGuard>} />
         </Route>
         <Route path="*" element={<Navigate to="/dashboard" replace />} />
       </Routes>
