@@ -135,6 +135,34 @@ const useAuthStore = create((set, get) => ({
         .eq('profile_id', uid)
       overrides = overridesData || []
 
+      // Vincular automáticamente el registro del cliente por user_id o correo
+      let clientRecord = null
+      const cleanEmail = (profile.email || email || '').trim().toLowerCase()
+      const { data: byUid } = await supabase
+        .from('clients')
+        .select('id, client_code, first_name, last_name, phone_primary, status, user_id')
+        .eq('user_id', uid)
+        .maybeSingle()
+
+      if (byUid) {
+        clientRecord = byUid
+      } else if (cleanEmail) {
+        const { data: byEmail } = await supabase
+          .from('clients')
+          .select('id, client_code, first_name, last_name, phone_primary, status, user_id')
+          .ilike('email', cleanEmail)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle()
+
+        if (byEmail) {
+          if (!byEmail.user_id) {
+            await supabase.from('clients').update({ user_id: uid }).eq('id', byEmail.id)
+          }
+          clientRecord = { ...byEmail, user_id: uid }
+        }
+      }
+
       // Cargar preferencias del usuario desde Supabase
       let userPrefs = { ...DEFAULT_PREFS }
       const { data: prefsData } = await supabase
@@ -158,6 +186,7 @@ const useAuthStore = create((set, get) => ({
         role,
         branch,
         company,
+        client: clientRecord,
         permissions,
         overrides,
       }
@@ -244,6 +273,15 @@ const useAuthStore = create((set, get) => ({
     const { user } = get()
     if (!user) return false
     if (user.role?.code === 'super_admin') return true
+
+    // Portal del Cliente: acceso nativo a sus 4 vistas principales
+    if (user.role?.code === 'client') {
+      const clientModules = ['dashboard', 'loans', 'investments', 'advertising']
+      if (clientModules.includes(module) && ['can_view', 'can_create'].includes(action)) {
+        return true
+      }
+    }
+
     // el permiso individual del empleado anula al del cargo, cuando existe para ese módulo
     const override = user.overrides?.find(o => o.module === module)
     if (override) return !!override[action]
