@@ -1,12 +1,22 @@
 import { useState, useEffect, useCallback } from 'react'
-import { Search, Plus, Edit2, Trash2 } from 'lucide-react'
+import { Search, Plus, Edit2, Trash2, MessageCircle } from 'lucide-react'
 import { db, supabase, fmtDate } from '@/lib/supabase'
 import { StatusBadge, Modal, Field, Pagination, Empty, Spinner } from '@/components/ui'
 import useAuthStore from '@/store/auth'
 
+const WHATSAPP_NUMBER = '5511945499699'
 const STATUS_OPTS = ['prospect', 'active', 'inactive', 'suspended', 'blacklist']
 const riskBadge = { low: 'badge-green', medium: 'badge-amber', high: 'badge-red', critical: 'badge-red' }
 const riskLabel = { low: 'Bajo', medium: 'Medio', high: 'Alto', critical: 'Crítico' }
+
+function buildClientWhatsAppUrl(client) {
+  const fullName = `${client?.first_name || ''} ${client?.last_name || ''}`.trim() || 'Cliente'
+  const code = client?.client_code || ''
+  const rawPhone = String(client?.phone_primary || WHATSAPP_NUMBER).replace(/\D/g, '')
+  const targetPhone = rawPhone || WHATSAPP_NUMBER
+  const text = `Hola ${fullName}, le contactamos de FIIRMAOSHPA${code ? ` (Ref: ${code})` : ''} respecto a su expediente y servicios disponibles.`
+  return `https://wa.me/${targetPhone}?text=${encodeURIComponent(text)}`
+}
 
 export default function Clients() {
   const { user, hasPermission } = useAuthStore()
@@ -262,6 +272,15 @@ export default function Clients() {
                     <td className="text-xs text-hpa-slate-5">{fmtDate(c.created_at)}</td>
                     <td className="text-right">
                       <div className="inline-flex items-center gap-1">
+                        <a
+                          href={buildClientWhatsAppUrl(c)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-ghost btn-sm btn-icon text-emerald-600 hover:bg-emerald-50"
+                          title="Contactar por WhatsApp"
+                        >
+                          <MessageCircle size={13} />
+                        </a>
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm btn-icon"
