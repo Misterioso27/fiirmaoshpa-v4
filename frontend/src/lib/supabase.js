@@ -1,221 +1,125 @@
-import { createClient } from '@supabase/supabase-js'
+import { createClient as createSupabaseClient } from '@supabase/supabase-js'
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL
-const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY
+const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || ''
+const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || ''
 
-export const supabase = createClient(supabaseUrl, supabaseAnonKey)
+export const supabase = createSupabaseClient(supabaseUrl, supabaseAnonKey, {
+  auth: {
+    persistSession: true,
+    autoRefreshToken: true,
+  },
+})
 
-// ─── FORMATTERS ─────────────────────────────────────────────
+const CURRENCY_SYMBOLS = {
+  DOP: 'RD$',
+  BRL: 'R$',
+  USD: '$',
+  EUR: '€',
+  GBP: '£',
+}
+
 export function fmt(amount, currency = 'DOP') {
-  return new Intl.NumberFormat('es-DO', {
-    style: 'currency', currency,
+  const sym = CURRENCY_SYMBOLS[currency] || CURRENCY_SYMBOLS.DOP
+  const num = parseFloat(amount || 0)
+  return `${sym} ${num.toLocaleString('en-US', {
     minimumFractionDigits: 2,
-    maximumFractionDigits: 2
-  }).format(amount || 0)
+    maximumFractionDigits: 2,
+  })}`
 }
 
-export function fmtDate(date) {
-  if (!date) return '—'
-  return new Date(date).toLocaleDateString('es-DO', {
-    day: '2-digit', month: 'short', year: 'numeric'
+export function fmtDate(value) {
+  if (!value) return '—'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return String(value)
+  return date.toLocaleDateString('es-DO', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
   })
 }
 
-export function fmtDateTime(date) {
-  if (!date) return '—'
-  return new Date(date).toLocaleString('es-DO', {
-    day: '2-digit', month: 'short', year: 'numeric',
-    hour: '2-digit', minute: '2-digit'
-  })
+function buildPagination(count = 0, page = 1, limit = 20) {
+  const total = count || 0
+  return {
+    total,
+    page,
+    limit,
+    pages: Math.max(1, Math.ceil(total / limit)),
+  }
 }
-
-export function fmtPercent(value) {
-  return `${(value || 0).toFixed(2)}%`
-}
-
-// ─── SUPABASE DIRECT API ────────────────────────────────────
-// Reemplaza las llamadas a Netlify Functions con Supabase directo
 
 export const db = {
-
-  // ── CLIENTS ──────────────────────────────────────────────
-  async getClients({ page = 1, limit = 20, search = '', status = '', companyId }) {
-    const offset = (page - 1) * limit
-    let query = supabase
-      .from('clients')
-      .select('*', { count: 'exact' })
-      .eq('company_id', companyId)
-      .range(offset, offset + limit - 1)
-      .order('created_at', { ascending: false })
-
-    if (status) query = query.eq('status', status)
-    if (search) query = query.or(`first_name.ilike.%${search}%,last_name.ilike.%${search}%,national_id.ilike.%${search}%,client_code.ilike.%${search}%`)
-
-    const { data, error, count } = await query
-    if (error) throw new Error(error.message)
-    return { clients: data, pagination: { total: count, page, limit, pages: Math.ceil(count / limit) } }
-  },
-
-  async createClient(clientData, companyId, branchId, userId) {
-    // Generar código secuencial
-    const { count } = await supabase
-      .from('clients')
-      .select('*', { count: 'exact', head: true })
-      .eq('company_id', companyId)
-
-    const clientCode = `HPA-C-${String((count || 0) + 1).padStart(4, '0')}`
-    const cleanEmail = clientData.email ? clientData.email.trim().toLowerCase() : null
-
-    // Si ya existe un profile con ese correo, vinculamos user_id desde el nacimiento del cliente
-    let linkedUserId = clientData.user_id || null
-    if (!linkedUserId && cleanEmail) {
-      const { data: existingProfile } = await supabase
-        .from('profiles')
-        .select('id')
-        .ilike('email', cleanEmail)
+  async getClientByUserId(userId, email = '') {
+    if (userId) {
+      const { data: byUid } = await supabase
+        .from('clients')
+        .select('id, client_code, first_name, last_name, phone_primary, email, status, user_id')
+        .eq('user_id', userId)
         .limit(1)
         .maybeSingle()
-      if (existingProfile?.id) linkedUserId = existingProfile.id
+      if (byUid) return byUid
     }
 
-    const { data, error } = await supabase
-      .from('clients')
-      .insert({
-        ...clientData,
-        email: cleanEmail,
-        user_id: linkedUserId,
-        company_id: companyId,
-        branch_id: branchId,
-        client_code: clientCode,
-        created_by: userId,
-        status: clientData.status || 'prospect',
-        kyc_status: 'pending',
-        kyc_level: 0,
-        internal_score: 0,
-        risk_score: 0,
-        risk_level: 'low'
-      })
-      .select()
-      .single()
-
-    if (error) throw new Error(error.message)
-    return data
-  },
-
-  async updateClient(id, updates, companyId) {
-    const cleanUpdates = { ...updates }
-    if (cleanUpdates.email) {
-      cleanUpdates.email = cleanUpdates.email.trim().toLowerCase()
-      if (!cleanUpdates.user_id) {
-        const { data: existingProfile } = await supabase
-          .from('profiles')
-          .select('id')
-          .ilike('email', cleanUpdates.email)
-          .limit(1)
-          .maybeSingle()
-        if (existingProfile?.id) cleanUpdates.user_id = existingProfile.id
-      }
-    }
-
-    const { data, error } = await supabase
-      .from('clients')
-      .update(cleanUpdates)
-      .eq('id', id)
-      .eq('company_id', companyId)
-      .select()
-      .single()
-    if (error) throw new Error(error.message)
-    return data
-  },
-
-  // Resuelve el registro de `clients` vinculado a un usuario del Portal (por user_id o auto-enlace por email)
-  async getClientByUserId(userId, email = null) {
-    if (!userId && !email) return null
-
-    if (userId) {
-      const { data, error } = await supabase
+    const cleanEmail = (email || '').trim().toLowerCase()
+    if (cleanEmail) {
+      const { data: byEmail } = await supabase
         .from('clients')
-        .select('id, first_name, last_name, client_code, email, phone_primary, status')
-        .eq('user_id', userId)
-        .maybeSingle()
-      if (error) throw new Error(error.message)
-      if (data) return data
-    }
-
-    // Respaldo: si fue creado por el admin con su correo pero user_id estaba NULL, auto-vincular
-    let targetEmail = email ? email.trim().toLowerCase() : null
-    if (!targetEmail && userId) {
-      const { data: prof } = await supabase
-        .from('profiles')
-        .select('email')
-        .eq('id', userId)
-        .maybeSingle()
-      targetEmail = prof?.email ? prof.email.trim().toLowerCase() : null
-    }
-
-    if (targetEmail) {
-      const { data: byEmail, error: emailErr } = await supabase
-        .from('clients')
-        .select('id, first_name, last_name, client_code, email, phone_primary, status, user_id')
-        .ilike('email', targetEmail)
+        .select('id, client_code, first_name, last_name, phone_primary, email, status, user_id')
+        .ilike('email', cleanEmail)
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle()
-
-      if (emailErr) throw new Error(emailErr.message)
       if (byEmail) {
         if (userId && !byEmail.user_id) {
-          await supabase
-            .from('clients')
-            .update({ user_id: userId })
-            .eq('id', byEmail.id)
+          await supabase.from('clients').update({ user_id: userId }).eq('id', byEmail.id)
         }
-        return byEmail
+        return { ...byEmail, user_id: userId || byEmail.user_id }
       }
     }
 
     return null
   },
 
-  // ── LOAN APPLICATIONS ────────────────────────────────────
-  async getLoanApplications({ page = 1, limit = 20, status = '', companyId, clientId = null }) {
-    const offset = (page - 1) * limit
-    let query = supabase
-      .from('loan_applications')
-      .select(`
-        *,
-        clients(first_name, last_name, client_code, phone_primary),
-        financial_products(name, code)
-      `, { count: 'exact' })
-      .eq('company_id', companyId)
-      .range(offset, offset + limit - 1)
+  async getClients({ page = 1, limit = 20, search = '', status = '', companyId } = {}) {
+    let q = supabase
+      .from('clients')
+      .select('*', { count: 'exact' })
       .order('created_at', { ascending: false })
 
-    if (status) query = query.eq('status', status)
-    if (clientId) query = query.eq('client_id', clientId)
+    if (companyId) q = q.eq('company_id', companyId)
+    if (status) q = q.eq('status', status)
 
-    const { data, error, count } = await query
+    if (search && search.trim()) {
+      const s = search.trim().replace(/%/g, '')
+      q = q.or(
+        `first_name.ilike.%${s}%,last_name.ilike.%${s}%,national_id.ilike.%${s}%,client_code.ilike.%${s}%,email.ilike.%${s}%`
+      )
+    }
+
+    const from = (page - 1) * limit
+    const { data, count, error } = await q.range(from, from + limit - 1)
     if (error) throw new Error(error.message)
-    return { applications: data, pagination: { total: count, page, limit, pages: Math.ceil(count / limit) } }
+
+    return {
+      clients: data || [],
+      pagination: buildPagination(count, page, limit),
+    }
   },
 
-  async createLoanApplication(appData, companyId, branchId, userId) {
-    const { count } = await supabase
-      .from('loan_applications')
-      .select('*', { count: 'exact', head: true })
-      .eq('company_id', companyId)
-
-    const appCode = `HPA-SOL-${String((count || 0) + 1).padStart(4, '0')}`
-
+  async createClient(payload, companyId, branchId, createdBy) {
+    const code = `CL-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`
     const { data, error } = await supabase
-      .from('loan_applications')
+      .from('clients')
       .insert({
-        ...appData,
+        ...payload,
+        client_code: payload.client_code || code,
         company_id: companyId,
-        branch_id: branchId,
-        application_code: appCode,
-        status: 'submitted',
-        created_by: userId
+        branch_id: branchId || null,
+        status: payload.status || 'active',
+        kyc_status: payload.kyc_status || 'pending',
+        risk_level: payload.risk_level || 'low',
+        internal_score: payload.internal_score ?? 650,
+        created_by: createdBy || null,
       })
       .select()
       .single()
@@ -224,163 +128,204 @@ export const db = {
     return data
   },
 
-  async updateLoanApplication(id, updates, companyId) {
+  async updateClient(id, payload, companyId) {
+    const cleanPayload = { ...payload }
+    delete cleanPayload.id
+    delete cleanPayload.created_at
+    cleanPayload.updated_at = new Date().toISOString()
+
+    let q = supabase.from('clients').update(cleanPayload).eq('id', id)
+    if (companyId) q = q.eq('company_id', companyId)
+    const { data, error } = await q.select().single()
+    if (error) throw new Error(error.message)
+    return data
+  },
+
+  async deleteClient(id, companyId) {
+    const childTables = [
+      'client_beneficiaries',
+      'client_documents',
+      'client_interactions',
+      'client_references',
+    ]
+    await Promise.allSettled(
+      childTables.map((tbl) => supabase.from(tbl).delete().eq('client_id', id))
+    )
+    let q = supabase.from('clients').delete().eq('id', id)
+    if (companyId) q = q.eq('company_id', companyId)
+    const { error } = await q
+    if (error) throw new Error(error.message)
+    return true
+  },
+
+  async getLoanApplications({ page = 1, limit = 20, status = '', companyId, clientId = null } = {}) {
+    let q = supabase
+      .from('loan_applications')
+      .select('*, clients(id, first_name, last_name, client_code, national_id, address, city)', {
+        count: 'exact',
+      })
+      .order('created_at', { ascending: false })
+
+    if (companyId) q = q.eq('company_id', companyId)
+    if (clientId) q = q.eq('client_id', clientId)
+    if (status) q = q.eq('status', status)
+
+    const from = (page - 1) * limit
+    const { data, count, error } = await q.range(from, from + limit - 1)
+    if (error) throw new Error(error.message)
+
+    return {
+      applications: data || [],
+      pagination: buildPagination(count, page, limit),
+    }
+  },
+
+  async createLoanApplication(payload, companyId, branchId, createdBy) {
+    const code = `SOL-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`
     const { data, error } = await supabase
       .from('loan_applications')
-      .update(updates)
-      .eq('id', id)
-      .eq('company_id', companyId)
+      .insert({
+        ...payload,
+        application_code: payload.application_code || code,
+        company_id: companyId,
+        branch_id: branchId || null,
+        created_by: createdBy || null,
+      })
+      .select()
+      .single()
+
+    if (error) throw new Error(error.message)
+    return data
+  },
+
+  async getLoans({ page = 1, limit = 20, status = '', companyId, clientId = null } = {}) {
+    let q = supabase
+      .from('loans')
+      .select('*, clients(id, first_name, last_name, client_code, phone_primary)', {
+        count: 'exact',
+      })
+      .order('created_at', { ascending: false })
+
+    if (companyId) q = q.eq('company_id', companyId)
+    if (clientId) q = q.eq('client_id', clientId)
+    if (status) q = q.eq('status', status)
+
+    const from = (page - 1) * limit
+    const { data, count, error } = await q.range(from, from + limit - 1)
+    if (error) throw new Error(error.message)
+
+    return {
+      loans: data || [],
+      pagination: buildPagination(count, page, limit),
+    }
+  },
+
+  async getInvestments({ page = 1, limit = 20, status = '', companyId, clientId = null } = {}) {
+    let q = supabase
+      .from('investments')
+      .select('*, clients(id, first_name, last_name, client_code)', { count: 'exact' })
+      .order('created_at', { ascending: false })
+
+    if (companyId) q = q.eq('company_id', companyId)
+    if (clientId) q = q.eq('client_id', clientId)
+    if (status) q = q.eq('status', status)
+
+    const from = (page - 1) * limit
+    const { data, count, error } = await q.range(from, from + limit - 1)
+    if (error) throw new Error(error.message)
+
+    return {
+      investments: data || [],
+      pagination: buildPagination(count, page, limit),
+    }
+  },
+
+  async createInvestment(payload, companyId, branchId, createdBy) {
+    const { data, error } = await supabase
+      .from('investments')
+      .insert({
+        ...payload,
+        company_id: companyId,
+        branch_id: branchId || null,
+        created_by: createdBy || null,
+      })
+      .select()
+      .single()
+
+    if (error) throw new Error(error.message)
+    return data
+  },
+
+  async getCollections({ tab = 'overdue', page = 1, limit = 20, search = '', companyId, clientId = null } = {}) {
+    let q = supabase
+      .from('loans')
+      .select('*, clients(id, first_name, last_name, client_code, phone_primary)', {
+        count: 'exact',
+      })
+      .order('created_at', { ascending: false })
+
+    if (companyId) q = q.eq('company_id', companyId)
+    if (clientId) q = q.eq('client_id', clientId)
+    if (tab === 'overdue') q = q.in('status', ['overdue', 'active'])
+    if (tab === 'promises') q = q.eq('status', 'defaulted')
+
+    const from = (page - 1) * limit
+    const { data, count, error } = await q.range(from, from + limit - 1)
+    if (error) throw new Error(error.message)
+
+    const filtered = (data || []).filter((row) => {
+      if (!search || !search.trim()) return true
+      const s = search.trim().toLowerCase()
+      const target = `${row.clients?.first_name || ''} ${row.clients?.last_name || ''} ${row.loan_code || ''} ${row.clients?.client_code || ''}`.toLowerCase()
+      return target.includes(s)
+    })
+
+    return {
+      items: filtered,
+      pagination: buildPagination(
+        search && search.trim() ? filtered.length : count,
+        page,
+        limit
+      ),
+    }
+  },
+
+  async createCollectionLog(payload) {
+    const { data, error } = await supabase
+      .from('collection_logs')
+      .insert(payload)
       .select()
       .single()
     if (error) throw new Error(error.message)
     return data
   },
 
-  // ── LOANS ────────────────────────────────────────────────
-  async getLoans({ page = 1, limit = 20, status = '', companyId, clientId = null }) {
-    const offset = (page - 1) * limit
-    let query = supabase
-      .from('loans')
-      .select(`
-        *,
-        clients(first_name, last_name, client_code, phone_primary),
-        financial_products(name, code)
-      `, { count: 'exact' })
-      .eq('company_id', companyId)
-      .range(offset, offset + limit - 1)
-      .order('created_at', { ascending: false })
-
-    if (status) query = query.eq('status', status)
-    if (clientId) query = query.eq('client_id', clientId)
-
-    const { data, error, count } = await query
-    if (error) throw new Error(error.message)
-    return { loans: data, pagination: { total: count, page, limit, pages: Math.ceil(count / limit) } }
-  },
-
-  // ── INVESTMENTS ──────────────────────────────────────────
-  async getInvestments({ page = 1, limit = 20, status = '', companyId }) {
-    const offset = (page - 1) * limit
-    let query = supabase
-      .from('investments')
-      .select(`
-        *,
-        clients(first_name, last_name, client_code),
-        financial_products(name, code)
-      `, { count: 'exact' })
-      .eq('company_id', companyId)
-      .range(offset, offset + limit - 1)
-      .order('created_at', { ascending: false })
-
-    if (status) query = query.eq('status', status)
-
-    const { data, error, count } = await query
-    if (error) throw new Error(error.message)
-    return { investments: data, pagination: { total: count, page, limit, pages: Math.ceil(count / limit) } }
-  },
-
-  // ── PRODUCTS ─────────────────────────────────────────────
-  async getProducts(companyId) {
-    const { data, error } = await supabase
-      .from('financial_products')
-      .select('*')
-      .eq('company_id', companyId)
-      .eq('is_active', true)
-      .order('name')
-    if (error) throw new Error(error.message)
-    return data || []
-  },
-
-  // ── CASH REGISTERS ───────────────────────────────────────
-  async getCashRegisters(companyId) {
-    const { data, error } = await supabase
-      .from('cash_registers')
-      .select('*')
-      .eq('company_id', companyId)
-      .order('name')
-    if (error) throw new Error(error.message)
-    return data || []
-  },
-
-  // ── EMPLOYEES ────────────────────────────────────────────
-  async getEmployees({ page = 1, limit = 20, companyId }) {
-    const offset = (page - 1) * limit
-    const { data, error, count } = await supabase
-      .from('employees')
-      .select(`
-        *,
-        profiles(full_name, email, avatar_url),
-        departments(name),
-        branches(name, code)
-      `, { count: 'exact' })
-      .eq('company_id', companyId)
-      .range(offset, offset + limit - 1)
-      .order('created_at', { ascending: false })
-
-    if (error) throw new Error(error.message)
-    return { employees: data, pagination: { total: count, page, limit, pages: Math.ceil(count / limit) } }
-  },
-
-  // ── COLLECTIONS ──────────────────────────────────────────
-  async getCollections({ page = 1, limit = 20, stage = '', companyId }) {
-    const offset = (page - 1) * limit
-    let query = supabase
-      .from('collection_cases')
-      .select(`
-        *,
-        clients(first_name, last_name, phone_primary),
-        loans(loan_code),
-        profiles(full_name)
-      `, { count: 'exact' })
-      .eq('company_id', companyId)
-      .range(offset, offset + limit - 1)
-      .order('days_overdue', { ascending: false })
-
-    if (stage) query = query.eq('stage', stage)
-
-    const { data, error, count } = await query
-    if (error) throw new Error(error.message)
-    return { cases: data, pagination: { total: count, page, limit, pages: Math.ceil(count / limit) } }
-  },
-
-  // ── AUDIT LOG ────────────────────────────────────────────
-  async getAuditLog({ page = 1, limit = 25, module = '', action = '', companyId }) {
-    const offset = (page - 1) * limit
-    let query = supabase
-      .from('audit_log')
+  async getCashMovements({ page = 1, limit = 20, companyId, branchId = null } = {}) {
+    let q = supabase
+      .from('cash_movements')
       .select('*', { count: 'exact' })
-      .eq('company_id', companyId)
-      .range(offset, offset + limit - 1)
       .order('created_at', { ascending: false })
 
-    if (module) query = query.eq('module', module)
-    if (action) query = query.eq('action', action)
+    if (companyId) q = q.eq('company_id', companyId)
+    if (branchId) q = q.eq('branch_id', branchId)
 
-    const { data, error, count } = await query
+    const from = (page - 1) * limit
+    const { data, count, error } = await q.range(from, from + limit - 1)
     if (error) throw new Error(error.message)
-    return { logs: data, pagination: { total: count, page, limit, pages: Math.ceil(count / limit) } }
+
+    return {
+      movements: data || [],
+      pagination: buildPagination(count, page, limit),
+    }
   },
 
-  // ── AI AGENTS ────────────────────────────────────────────
-  async getAgents(companyId) {
+  async createCashMovement(payload) {
     const { data, error } = await supabase
-      .from('ai_agents')
-      .select('*')
-      .eq('company_id', companyId)
-      .eq('is_active', true)
-      .order('name')
+      .from('cash_movements')
+      .insert(payload)
+      .select()
+      .single()
     if (error) throw new Error(error.message)
-    return data || []
+    return data
   },
-
-  async getPendingDecisions(companyId) {
-    const { data, error } = await supabase
-      .from('ai_decisions')
-      .select('*, ai_agents(name, avatar_emoji)')
-      .eq('company_id', companyId)
-      .eq('status', 'pending')
-      .order('created_at', { ascending: false })
-    if (error) throw new Error(error.message)
-    return data || []
-  }
 }
