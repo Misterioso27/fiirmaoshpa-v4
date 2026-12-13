@@ -2,6 +2,21 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { supabase } from '../lib/supabase';
 import useAuthStore from '../store/auth';
 
+const WHATSAPP_NUMBER = '5511945499699';
+
+function buildAdvertisingWhatsAppUrl(banner, extraText = '') {
+  const advertiser = banner?.advertiser_name || 'Cliente / Inversionista';
+  const company = banner?.company_name || 'Sin empresa';
+  const period = banner?.period_type || 'monthly';
+  const amount = Number(banner?.amount_paid || 0).toLocaleString('en-US', { minimumFractionDigits: 2 });
+  const status = banner?.status || 'pending';
+  const payStatus = banner?.payment_status || 'pending';
+  const msg =
+    extraText ||
+    `Hola FIIRMAOSHPA, contacto por publicidad: Anunciante: ${advertiser} | Empresa: ${company} | Período: ${period} | Monto: RD$${amount} | Estado: ${status} (${payStatus}).`;
+  return `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(msg)}`;
+}
+
 const VALID_BANNER_STATUSES = [
   { value: 'pending', label: 'Pendiente' },
   { value: 'approved', label: 'Aprobado' },
@@ -309,6 +324,14 @@ export default function Advertising() {
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            <a
+              href={buildAdvertisingWhatsAppUrl(activeBanner)}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-500"
+            >
+              WhatsApp
+            </a>
             <button
               type="button"
               onClick={() => openEdit(activeBanner)}
@@ -343,13 +366,23 @@ export default function Advertising() {
               : 'Gestión de espacios publicitarios, continuidad y banners activos'}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => openNew()}
-          className="px-4 py-2 rounded-lg bg-blue-950 text-white text-sm font-medium hover:bg-blue-900"
-        >
-          + Nueva Solicitud
-        </button>
+        <div className="flex items-center gap-2">
+          <a
+            href={buildAdvertisingWhatsAppUrl(null, `Hola FIIRMAOSHPA, soy ${user?.full_name || user?.email || 'Cliente'} y deseo consultar sobre espacios publicitarios.`)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="px-4 py-2 rounded-lg bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-700"
+          >
+            WhatsApp
+          </a>
+          <button
+            type="button"
+            onClick={() => openNew()}
+            className="px-4 py-2 rounded-lg bg-blue-950 text-white text-sm font-medium hover:bg-blue-900"
+          >
+            + Nueva Solicitud
+          </button>
+        </div>
       </div>
 
       <div className="flex gap-6 border-b text-sm">
@@ -461,6 +494,15 @@ export default function Advertising() {
                     </td>
                     <td className="p-3.5">
                       <div className="flex items-center justify-end gap-1.5">
+                        <a
+                          href={buildAdvertisingWhatsAppUrl(b)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-2 py-1 rounded bg-emerald-50 text-emerald-700 hover:bg-emerald-100 text-xs font-medium"
+                          title="Enviar detalle por WhatsApp"
+                        >
+                          WA
+                        </a>
                         {isAdminOrStaff ? (
                           <>
                             <button
@@ -762,7 +804,7 @@ export default function Advertising() {
                     type="submit"
                     className="px-4 py-2 rounded-lg bg-blue-950 text-white font-semibold"
                   >
-                    {isClient ? 'Enviar Solicitud' : 'Guardar Cambios'}
+                    {isClient ? 'Enviar Solicitud' : editingBanner ? 'Guardar Cambios' : 'Registrar Anuncio'}
                   </button>
                 </div>
               </div>
