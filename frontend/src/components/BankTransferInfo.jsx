@@ -1,102 +1,160 @@
-import { useState, useEffect } from 'react'
-import { Landmark, Copy, Check } from 'lucide-react'
+import { useState, useEffect, useCallback } from 'react'
+import { Building2, Copy, Check, MessageCircle } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
+import { Spinner } from '@/components/ui'
+import useAuthStore from '@/store/auth'
 
-const PAISES = [
-  { value: 'DO', flag: '🇩🇴', label: 'República Dominicana' },
-  { value: 'BR', flag: '🇧🇷', label: 'Brasil' },
-  { value: 'US', flag: '🇺🇸', label: 'Estados Unidos' },
-]
+const WHATSAPP_NUMBER = '5511945499699'
 
-function CopyField({ label, value }) {
-  const [copied, setCopied] = useState(false)
-  if (!value) return null
-  function copy() {
-    navigator.clipboard?.writeText(value)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1500)
-  }
-  return (
-    <div className="flex items-center justify-between py-1.5 border-b border-hpa-slate-2 last:border-0">
-      <div>
-        <p className="text-2xs text-hpa-slate-5">{label}</p>
-        <p className="text-sm font-semibold text-hpa-slate-9 font-mono">{value}</p>
-      </div>
-      <button onClick={copy} className="btn btn-ghost btn-sm btn-icon" title="Copiar">
-        {copied ? <Check size={14} className="text-emerald-600" /> : <Copy size={14} />}
-      </button>
-    </div>
-  )
+function buildReceiptWhatsAppUrl(account, user) {
+  const bankLabel = account?.label || account?.bank_name || 'Cuenta Bancaria'
+  const accNum = account?.account_number || ''
+  const cur = account?.currency || 'DOP'
+  const sender = user?.full_name || user?.email || 'Cliente'
+  const msg = `Hola FIIRMAOSHPA, soy ${sender}. Realicé/deseo confirmar una transferencia a ${bankLabel}${accNum ? ` (${accNum})` : ''} en ${cur} y adjuntaré mi comprobante.`
+  return `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(msg)}`
 }
 
-// ── Muestra las cuentas bancarias activas de la empresa para que el cliente transfiera ──
-export default function BankTransferInfo({ companyId, defaultCountry = 'DO' }) {
-  const [country, setCountry] = useState(defaultCountry)
+export default function BankTransferInfo({ companyId: propCompanyId }) {
+  const { user } = useAuthStore()
+  const companyId = propCompanyId || user?.company?.id || 'a0000000-0000-4000-8000-000000000001'
+
   const [accounts, setAccounts] = useState([])
   const [loading, setLoading] = useState(true)
+  const [copiedId, setCopiedId] = useState(null)
 
-  useEffect(() => {
-    (async () => {
-      setLoading(true)
-      try {
-        const { data } = await supabase
-          .from('bank_accounts')
-          .select('*')
-          .eq('company_id', companyId)
-          .eq('is_active', true)
-          .order('is_primary', { ascending: false })
-        setAccounts(data || [])
-      } catch (e) { console.error(e) }
-      setLoading(false)
-    })()
+  const loadAccounts = useCallback(async () => {
+    if (!companyId) return
+    setLoading(true)
+    try {
+      const { data, error } = await supabase
+        .from('bank_accounts')
+        .select('*')
+        .eq('company_id', companyId)
+        .eq('is_active', true)
+        .order('is_primary', { ascending: false })
+
+      if (error) throw error
+      setAccounts(data || [])
+    } catch (err) {
+      console.error('Error cargando cuentas bancarias:', err)
+    }
+    setLoading(false)
   }, [companyId])
 
-  const cuentasPais = accounts.filter(a => a.country === country)
+  useEffect(() => {
+    loadAccounts()
+  }, [loadAccounts])
+
+  function copyText(text, id) {
+    if (!text) return
+    if (navigator?.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).catch(() => {})
+    }
+    setCopiedId(id)
+    setTimeout(() => setCopiedId(null), 1800)
+  }
 
   return (
-    <div className="border border-hpa-slate-2 rounded-xl overflow-hidden">
-      <div className="p-3 bg-hpa-slate-1 flex items-center gap-2">
-        <Landmark size={14} className="text-hpa-700" />
-        <p className="text-xs font-bold text-hpa-slate-7 uppercase tracking-wide">¿Dónde transferir?</p>
-      </div>
-      <div className="p-3">
-        <div className="grid grid-cols-3 gap-2 mb-3">
-          {PAISES.map(p => (
-            <button key={p.value} type="button"
-              className={`p-2 rounded-lg border-2 text-center transition-all ${country === p.value ? 'border-hpa-700 bg-hpa-700/5' : 'border-hpa-slate-2 hover:border-hpa-slate-3'}`}
-              onClick={() => setCountry(p.value)}>
-              <p className="text-lg">{p.flag}</p>
-              <p className="text-2xs font-semibold text-hpa-slate-8">{p.value}</p>
-            </button>
-          ))}
+    <div className="space-y-3">
+      <div className="flex items-center justify-between flex-wrap gap-2">
+        <div className="flex items-center gap-2">
+          <Building2 size={16} className="text-blue-900" />
+          <h3 className="text-sm font-bold text-hpa-slate-9">
+            Datos Bancarios para Transferencias y Comprobantes
+          </h3>
         </div>
-
-        {loading ? (
-          <p className="text-xs text-hpa-slate-5 text-center py-3">Cargando cuentas...</p>
-        ) : cuentasPais.length === 0 ? (
-          <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800 text-center">
-            ⚠️ No hay cuentas configuradas para {PAISES.find(p => p.value === country)?.label} todavía. Contacta a soporte para coordinar tu transferencia.
-          </div>
-        ) : (
-          <div className="space-y-3">
-            {cuentasPais.map(acc => (
-              <div key={acc.id} className="p-3 bg-white border border-hpa-slate-2 rounded-lg">
-                <div className="flex items-center justify-between mb-1.5">
-                  <p className="text-sm font-bold text-hpa-slate-9">{acc.label}</p>
-                  {acc.is_primary && <span className="badge badge-gold text-2xs">Principal</span>}
-                </div>
-                <CopyField label="Banco" value={acc.bank_name} />
-                <CopyField label="Titular" value={acc.holder_name} />
-                <CopyField label="Número de cuenta" value={acc.account_number} />
-                <CopyField label="Clave PIX" value={acc.pix_key} />
-                <CopyField label="Routing (ABA)" value={acc.routing_aba} />
-                <CopyField label="SWIFT/BIC" value={acc.swift_bic} />
-                <CopyField label="IBAN" value={acc.iban} />
-              </div>
-            ))}
-          </div>
-        )}
+        <a
+          href={buildReceiptWhatsAppUrl(accounts[0], user)}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="btn btn-ghost btn-sm text-emerald-700"
+        >
+          <MessageCircle size={13} /> Enviar Comprobante por WhatsApp
+        </a>
       </div>
+
+      {loading ? (
+        <div className="py-6 text-center">
+          <Spinner size={18} className="mx-auto" />
+        </div>
+      ) : accounts.length === 0 ? (
+        <div className="p-4 rounded-lg bg-hpa-slate-1 border border-hpa-slate-2 flex items-center justify-between gap-3 flex-wrap text-xs">
+          <span className="text-hpa-slate-6">
+            No hay cuentas bancarias activas registradas aún. Solicita los datos vigentes por WhatsApp.
+          </span>
+          <a
+            href={buildReceiptWhatsAppUrl(null, user)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn btn-primary btn-sm"
+          >
+            <MessageCircle size={13} /> Consultar por WhatsApp
+          </a>
+        </div>
+      ) : (
+        <div className="grid md:grid-cols-2 gap-3">
+          {accounts.map((acc) => {
+            const copyValue = acc.account_number || acc.pix_key || acc.iban || ''
+            return (
+              <div
+                key={acc.id}
+                className="p-3.5 rounded-xl border border-hpa-slate-2 bg-hpa-slate-1 space-y-1.5 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-hpa-slate-9">
+                    {acc.label || acc.bank_name || 'Cuenta'}
+                  </span>
+                  <span className="badge badge-gray">{acc.currency || 'DOP'}</span>
+                </div>
+                {acc.bank_name && (
+                  <p className="text-hpa-slate-6">
+                    Banco: <strong className="text-hpa-slate-9">{acc.bank_name}</strong>
+                  </p>
+                )}
+                {acc.account_number && (
+                  <p className="text-hpa-slate-6 font-mono">
+                    Cuenta: <strong className="text-hpa-slate-9">{acc.account_number}</strong>
+                  </p>
+                )}
+                {acc.pix_key && (
+                  <p className="text-hpa-slate-6 font-mono">
+                    PIX / Clave: <strong className="text-hpa-slate-9">{acc.pix_key}</strong>
+                  </p>
+                )}
+                {acc.holder_name && (
+                  <p className="text-hpa-slate-6">
+                    Titular: <span className="text-hpa-slate-9">{acc.holder_name}</span>
+                  </p>
+                )}
+
+                <div className="pt-2 flex items-center justify-between gap-2">
+                  {copyValue ? (
+                    <button
+                      type="button"
+                      onClick={() => copyText(copyValue, acc.id)}
+                      className="btn btn-ghost btn-sm"
+                    >
+                      {copiedId === acc.id ? <Check size={12} /> : <Copy size={12} />}
+                      {copiedId === acc.id ? 'Copiado' : 'Copiar dato'}
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                  <a
+                    href={buildReceiptWhatsAppUrl(acc, user)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-ghost btn-sm text-emerald-700"
+                  >
+                    <MessageCircle size={12} /> Confirmar pago
+                  </a>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
     </div>
   )
 }
