@@ -1,260 +1,395 @@
 import { useState, useEffect, useCallback } from 'react'
-import { 
-  QrCode, 
-  Send, 
-  CheckCircle, 
-  Copy, 
-  Wallet 
+import {
+  PhoneCall, CheckCircle2, AlertTriangle, Search,
+  MessageCircle, Calendar, DollarSign, Plus, Edit2
 } from 'lucide-react'
-import { supabase, fmtDate } from '@/lib/supabase'
-import { StatusBadge, Modal, Field, Spinner, Empty } from '@/components/ui'
+import { db, supabase, fmt, fmtDate } from '@/lib/supabase'
+import { StatusBadge, Modal, Field, Pagination, Empty, Spinner, Tabs } from '@/components/ui'
 import useAuthStore from '@/store/auth'
+
+const WHATSAPP_NUMBER = '5511945499699'
+
+const CURRENCIES = {
+  DOP: { symbol: 'RD$', label: 'Peso Dominicano' },
+  BRL: { symbol: 'R$',  label: 'Real Brasileño' },
+  USD: { symbol: '$',   label: 'Dólar Americano' },
+  EUR: { symbol: '€',   label: 'Euro' },
+  GBP: { symbol: '£',   label: 'Libra Esterlina' },
+}
+
+function fmtCurrency(amount, currency = 'DOP') {
+  const c = CURRENCIES[currency] || CURRENCIES.DOP
+  return `${c.symbol} ${parseFloat(amount || 0).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`
+}
+
+function buildCollectionWhatsAppUrl(item) {
+  const code = item?.loan_code || item?.installment_code || item?.id || 'Cuenta'
+  const clientName =
+    `${item?.clients?.first_name || ''} ${item?.clients?.last_name || ''}`.trim() ||
+    item?.client_name ||
+    'Cliente'
+  const cur = item?.currency || 'DOP'
+  const amount = item?.amount_due ?? item?.balance_due ?? item?.balance_total ?? 0
+  const msg = `Hola FIIRMAOSHPA, seguimiento de cobranza para ${clientName} (Ref: ${code}) por ${fmtCurrency(amount, cur)}.`
+  return `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(msg)}`
+}
 
 export default function Collections() {
   const { user } = useAuthStore()
   const companyId = user?.company?.id || 'a0000000-0000-4000-8000-000000000001'
+  const branchId  = user?.branch?.id  || 'b0000000-0000-4000-8000-000000000001'
+  const isClient  = user?.role?.code === 'client'
 
-  const [loans, setLoans] = useState([])
-  const [loading, setLoading] = useState(true)
-  const [selectedLoan, setSelectedLoan] = useState(null)
-  const [showPixModal, setShowPixModal] = useState(false)
-  const [pixKey, setPixKey] = useState('')
-  const [copied, setCopied] = useState(false)
-  const [activeSessions, setActiveSessions] = useState([])
+  const [tab, setTab]               = useState('overdue')
+  const [items, setItems]           = useState([])
+  const [loading, setLoading]       = useState(true)
+  const [search, setSearch]         = useState('')
+  const [page, setPage]             = useState(1)
+  const [pagination, setPagination] = useState({})
+  const [myClientId, setMyClientId] = useState(null)
+  const [resolvingClient, setResolvingClient] = useState(isClient)
 
-  const loadData = useCallback(async () => {
-    setLoading(true)
-    try {
-      const { data: loanData, error: loanErr } = await supabase
-        .from('loans')
-        .select(`
-          id, code, amount, currency, status,
-          clients (id, name, phone_primary),
-          loan_schedule (id, installment_number, amount, due_date, status)
-        `)
-        .eq('company_id', companyId)
-        .eq('status', 'active')
-
-      if (!loanErr) setLoans(loanData || [])
-
-      const { data: bankData } = await supabase
-        .from('bank_accounts')
-        .select('pix_key')
-        .eq('company_id', companyId)
-        .limit(1)
-        .maybeSingle()
-
-      setPixKey(bankData?.pix_key || 'fiirmaoshpallc@gmail.com')
-
-      const { data: cashData } = await supabase
-        .from('cash_sessions')
-        .select('id, currency, status')
-        .eq('company_id', companyId)
-        .eq('status', 'open')
-
-      setActiveSessions(cashData || [])
-    } catch (err) {
-      console.error(err)
-    }
-    setLoading(false)
-  }, [companyId])
+  const [showLogModal, setShowLogModal] = useState(false)
+  const [selectedItem, setSelectedItem] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const [logForm, setLogForm] = useState({
+    action_type: 'whatsapp',
+    promise_date: '',
+    promise_amount: '',
+    notes: '',
+  })
 
   useEffect(() => {
-    loadData()
-  }, [loadData])
-
-  function handleSendWhatsApp(loan, scheduleItem) {
-    const phone = loan.clients?.phone_primary?.replace(/[^0-9]/g, '')
-    if (!phone) {
-      alert('El cliente no tiene un número de teléfono válido asignado.')
+    if (!isClient || !user?.id) {
+      setResolvingClient(false)
       return
     }
+    ;(async () => {
+      try {
+        const c = await db.getClientByUserId(user.id, user?.email)
+        setMyClientId(c?.id || null)
+      } catch (e) {
+        console.error(e)
+      }
+      setResolvingClient(false)
+    })()
+  }, [isClient, user?.id, user?.email])
 
-    const clientName = loan.clients?.name || 'Cliente'
-    const amountFormatted = `${loan.currency || 'RD$'} ${parseFloat(scheduleItem.amount).toLocaleString('en-US', { minimumFractionDigits: 2 })}`
-    const dueDateFormatted = fmtDate(scheduleItem.due_date)
+  const load = useCallback(async () => {
+    if (!companyId) return
+    if (isClient && resolvingClient) return
+    if (isClient && !myClientId) {
+      setItems([])
+      setPagination({})
+      setLoading(false)
+      return
+    }
+    setLoading(true)
+    try {
+      if (typeof db.getCollections === 'function') {
+        const data = await db.getCollections({
+          tab,
+          page,
+          limit: 20,
+          search,
+          companyId,
+          clientId: isClient ? myClientId : null,
+        })
+        setItems(data.items || data.collections || [])
+        setPagination(data.pagination || {})
+      } else {
+        let q = supabase
+          .from('loans')
+          .select('*, clients(id, first_name, last_name, client_code, phone_primary)', { count: 'exact' })
+          .eq('company_id', companyId)
+          .order('created_at', { ascending: false })
 
-    const text = encodeURIComponent(
-      `Hola ${clientName}, le escribimos de FIIRMAOSHPA Enterprise.\n\n` +
-      `Le recordamos que su cuota #${scheduleItem.installment_number} por valor de ${amountFormatted} vence el ${dueDateFormatted}.\n\n` +
-      `Puede realizar su pago vía PIX (Clave: ${pixKey}) o transferencia bancaria.\n\n` +
-      `¡Muchas gracias por su puntualidad!`
-    )
+        if (isClient && myClientId) q = q.eq('client_id', myClientId)
+        if (tab === 'overdue') q = q.in('status', ['overdue', 'active'])
+        if (tab === 'promises') q = q.eq('status', 'defaulted')
 
-    window.open(`https://wa.me/${phone}?text=${text}`, '_blank')
+        const from = (page - 1) * 20
+        const { data, count, error } = await q.range(from, from + 19)
+        if (error) throw error
+
+        const filtered = (data || []).filter((row) => {
+          if (!search.trim()) return true
+          const s = search.toLowerCase()
+          const full = `${row.clients?.first_name || ''} ${row.clients?.last_name || ''} ${row.loan_code || ''} ${row.clients?.client_code || ''}`.toLowerCase()
+          return full.includes(s)
+        })
+
+        setItems(filtered)
+        setPagination({
+          total: search.trim() ? filtered.length : (count || 0),
+          pages: Math.max(1, Math.ceil((search.trim() ? filtered.length : (count || 0)) / 20)),
+        })
+      }
+    } catch (e) {
+      console.error('Error cargando cobranzas:', e)
+    }
+    setLoading(false)
+  }, [tab, page, search, companyId, isClient, myClientId, resolvingClient])
+
+  useEffect(() => {
+    load()
+  }, [load])
+
+  function openLogModal(item) {
+    setSelectedItem(item)
+    setLogForm({
+      action_type: 'whatsapp',
+      promise_date: '',
+      promise_amount: item.balance_total ?? item.amount_due ?? '',
+      notes: '',
+    })
+    setShowLogModal(true)
   }
 
-  function handleOpenPix(loan, scheduleItem) {
-    setSelectedLoan({ loan, scheduleItem })
-    setShowPixModal(true)
-  }
+  async function saveLog() {
+    if (!selectedItem) return
+    setSaving(true)
+    try {
+      const payload = {
+        company_id: companyId,
+        branch_id: branchId,
+        loan_id: selectedItem.id,
+        client_id: selectedItem.client_id || null,
+        channel: logForm.action_type,
+        promise_date: logForm.promise_date || null,
+        promise_amount: logForm.promise_amount ? parseFloat(logForm.promise_amount) : null,
+        notes: logForm.notes || null,
+        created_by: user?.id || null,
+      }
 
-  function copyToClipboard(text) {
-    navigator.clipboard.writeText(text)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
+      if (typeof db.createCollectionLog === 'function') {
+        await db.createCollectionLog(payload)
+      } else {
+        const { error } = await supabase.from('collection_logs').insert(payload)
+        if (error) throw error
+      }
+
+      setShowLogModal(false)
+      setSelectedItem(null)
+      load()
+    } catch (err) {
+      alert('❌ Error al guardar gestión de cobro: ' + err.message)
+    }
+    setSaving(false)
   }
 
   return (
-    <div className="space-y-6 animate-fade-in">
-      <div className="flex items-center justify-between">
+    <div className="space-y-5 animate-fade-in">
+      <div className="flex items-center justify-between flex-wrap gap-2">
         <div>
-          <h2 className="text-xl font-bold text-hpa-slate-9">Cobranza y Pagos Digitales</h2>
-          <p className="text-xs text-slate-500">Gestión de cuotas pendientes, recordatorios y cobros por PIX / Multimoneda</p>
+          <h2 className="text-xl font-bold text-hpa-slate-9">
+            {isClient ? 'Mis Cobranzas y Cuotas' : 'Cobranzas'}
+          </h2>
+          <p className="text-xs text-hpa-slate-5 mt-0.5">
+            {isClient
+              ? 'Consulta tus saldos pendientes, fechas de pago y coordina por WhatsApp'
+              : 'Seguimiento de cuentas por cobrar, mora y acuerdos de pago'}
+          </p>
         </div>
+        <a
+          href={buildCollectionWhatsAppUrl({})}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="btn btn-primary"
+        >
+          <MessageCircle size={15} /> WhatsApp Cobranzas
+        </a>
+      </div>
 
-        <div className="flex items-center gap-2">
-          {['BRL', 'USD', 'DOP'].map(curr => {
-            const isOpen = activeSessions.some(s => s.currency === curr)
-            return (
-              <span 
-                key={curr} 
-                className={`inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-1 rounded-full ${
-                  isOpen ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-700'
-                }`}
-              >
-                <Wallet size={12} />
-                Caja {curr}: {isOpen ? 'Abierta' : 'Cerrada'}
-              </span>
-            )
-          })}
+      <div className="card p-4 flex items-center justify-between gap-3 flex-wrap">
+        <Tabs
+          tabs={[
+            { id: 'overdue',  label: isClient ? 'Pendientes / Activas' : 'Cartera / Mora' },
+            { id: 'promises', label: isClient ? 'Seguimiento'         : 'Casos Especiales' },
+          ]}
+          active={tab}
+          onChange={(t) => {
+            setTab(t)
+            setPage(1)
+          }}
+        />
+        <div className="relative flex-1 min-w-52 max-w-sm">
+          <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-hpa-slate-4" />
+          <input
+            className="input pl-8"
+            placeholder="Buscar por cliente, código o préstamo..."
+            value={search}
+            onChange={(e) => {
+              setSearch(e.target.value)
+              setPage(1)
+            }}
+          />
         </div>
       </div>
 
-      <div className="card p-0 overflow-hidden shadow-sm border border-slate-200">
+      <div className="card p-0 overflow-hidden">
         <div className="table-wrapper">
-          <table className="table w-full text-left border-collapse">
+          <table className="table">
             <thead>
-              <tr className="bg-slate-50 border-b text-xs font-semibold text-slate-600">
-                <th className="p-3">CÓDIGO / CLIENTE</th>
-                <th className="p-3">TELÉFONO</th>
-                <th className="p-3">CUOTA</th>
-                <th className="p-3">MONTO CUOTA</th>
-                <th className="p-3">VENCIMIENTO</th>
-                <th className="p-3">ESTADO</th>
-                <th className="p-3 text-right">ACCIONES RÁPIDAS</th>
+              <tr>
+                <th>Referencia</th>
+                {!isClient && <th>Cliente</th>}
+                <th>Monto / Saldo</th>
+                <th>Cuota</th>
+                <th>Estado</th>
+                <th>Fecha</th>
+                <th className="text-right">Acciones</th>
               </tr>
             </thead>
             <tbody>
               {loading ? (
                 <tr>
                   <td colSpan={7} className="py-12 text-center">
-                    <Spinner size={24} className="mx-auto" />
+                    <Spinner size={20} className="mx-auto" />
                   </td>
                 </tr>
-              ) : loans.length === 0 ? (
+              ) : items.length === 0 ? (
                 <tr>
                   <td colSpan={7}>
-                    <Empty title="No hay cuotas pendientes para cobro" />
+                    <Empty
+                      icon={CheckCircle2}
+                      title="Sin cuentas pendientes en esta vista"
+                      desc="No hay registros de cobranza que coincidan con los filtros actuales."
+                    />
                   </td>
                 </tr>
               ) : (
-                loans.flatMap(loan => 
-                  (loan.loan_schedule || [])
-                    .filter(s => s.status === 'pending')
-                    .map(schedule => (
-                      <tr key={schedule.id} className="border-b hover:bg-slate-50/50 text-sm">
-                        <td className="p-3">
-                          <p className="font-bold text-slate-800">{loan.code}</p>
-                          <p className="text-xs text-slate-500">{loan.clients?.name}</p>
+                items.map((item) => {
+                  const amount = item.balance_total ?? item.amount_due ?? item.principal_amount ?? 0
+                  return (
+                    <tr key={item.id}>
+                      <td className="font-mono text-xs font-semibold">
+                        {item.loan_code || item.installment_code || item.id?.slice(0, 8)}
+                      </td>
+                      {!isClient && (
+                        <td>
+                          <p className="font-medium text-hpa-slate-9">
+                            {item.clients?.first_name} {item.clients?.last_name}
+                          </p>
+                          <p className="text-xs text-hpa-slate-5">
+                            {item.clients?.phone_primary || item.clients?.client_code || '—'}
+                          </p>
                         </td>
-                        <td className="p-3 text-slate-600 font-mono text-xs">
-                          {loan.clients?.phone_primary || 'Sin teléfono'}
-                        </td>
-                        <td className="p-3">
-                          <span className="badge badge-blue">Cuota #{schedule.installment_number}</span>
-                        </td>
-                        <td className="p-3 font-semibold text-slate-900">
-                          {loan.currency || 'RD$'} {parseFloat(schedule.amount).toLocaleString('en-US', { minimumFractionDigits: 2 })}
-                        </td>
-                        <td className="p-3 text-xs text-slate-600">
-                          {fmtDate(schedule.due_date)}
-                        </td>
-                        <td className="p-3">
-                          <StatusBadge status={schedule.status} />
-                        </td>
-                        <td className="p-3 text-right">
-                          <div className="flex items-center justify-end gap-2">
+                      )}
+                      <td className="font-numeric font-semibold">
+                        {fmtCurrency(amount, item.currency)}
+                      </td>
+                      <td className="font-numeric">
+                        {item.installment_amount != null
+                          ? fmtCurrency(item.installment_amount, item.currency)
+                          : '—'}
+                      </td>
+                      <td>
+                        <StatusBadge status={item.status || 'active'} />
+                      </td>
+                      <td className="text-xs text-hpa-slate-5">
+                        {fmtDate(item.due_date || item.disbursed_at || item.created_at)}
+                      </td>
+                      <td className="text-right">
+                        <div className="inline-flex items-center gap-1">
+                          <a
+                            href={buildCollectionWhatsAppUrl(item)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="btn btn-ghost btn-sm btn-icon text-emerald-600"
+                            title="Contactar por WhatsApp"
+                          >
+                            <MessageCircle size={13} />
+                          </a>
+                          {!isClient && (
                             <button
-                              onClick={() => handleSendWhatsApp(loan, schedule)}
-                              className="inline-flex items-center gap-1 text-xs bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-1.5 rounded font-medium transition-colors"
-                              title="Enviar recordatorio por WhatsApp"
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => openLogModal(item)}
+                              title="Registrar gestión o promesa de pago"
                             >
-                              <Send size={13} />
-                              WhatsApp
+                              <PhoneCall size={12} /> Gestionar
                             </button>
-
-                            <button
-                              onClick={() => handleOpenPix(loan, schedule)}
-                              className="inline-flex items-center gap-1 text-xs bg-cyan-700 hover:bg-cyan-800 text-white px-2.5 py-1.5 rounded font-medium transition-colors"
-                              title="Generar código PIX"
-                            >
-                              <QrCode size={13} />
-                              PIX (BRL)
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))
-                )
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })
               )}
             </tbody>
           </table>
         </div>
+        <Pagination
+          page={page}
+          pages={pagination.pages}
+          total={pagination.total}
+          limit={20}
+          onChange={setPage}
+        />
       </div>
 
-      <Modal isOpen={showPixModal} onClose={() => setShowPixModal(false)} title="Cobro Digital por PIX (Brasil / BRL)">
-        {selectedLoan && (
-          <div className="space-y-5 py-2">
-            <div className="p-4 bg-slate-50 border rounded-lg space-y-2">
-              <div className="flex justify-between text-sm">
-                <span className="text-slate-500">Cliente:</span>
-                <span className="font-semibold text-slate-800">{selectedLoan.loan.clients?.name}</span>
-              </div>
-              <div className="flex justify-between text-sm">
-                <span className="text-slate-500">Préstamo:</span>
-                <span className="font-mono">{selectedLoan.loan.code}</span>
-              </div>
-              <div className="flex justify-between text-sm">
-                <span className="text-slate-500">Monto Cuota:</span>
-                <span className="font-bold text-emerald-700 text-base">
-                  {selectedLoan.loan.currency || 'RD$'} {parseFloat(selectedLoan.scheduleItem.amount).toLocaleString('en-US', { minimumFractionDigits: 2 })}
-                </span>
-              </div>
-            </div>
+      <Modal
+        open={showLogModal}
+        onClose={() => setShowLogModal(false)}
+        title={`Gestión de Cobranza — ${selectedItem?.loan_code || ''}`}
+        footer={
+          <>
+            <button type="button" className="btn btn-ghost" onClick={() => setShowLogModal(false)}>
+              Cancelar
+            </button>
+            <button type="button" className="btn btn-primary" onClick={saveLog} disabled={saving}>
+              {saving ? <Spinner size={14} /> : 'Guardar Gestión'}
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <Field label="Canal de Contacto">
+            <select
+              className="select"
+              value={logForm.action_type}
+              onChange={(e) => setLogForm((f) => ({ ...f, action_type: e.target.value }))}
+            >
+              <option value="whatsapp">WhatsApp</option>
+              <option value="phone">Llamada telefónica</option>
+              <option value="visit">Visita presencial</option>
+              <option value="email">Correo electrónico</option>
+            </select>
+          </Field>
 
-            <div className="text-center space-y-3 p-4 border-2 border-dashed border-slate-300 rounded-lg bg-white">
-              <div className="mx-auto w-36 h-36 bg-slate-900 text-white flex items-center justify-center rounded-lg shadow-inner">
-                <QrCode size={96} className="text-emerald-400" />
-              </div>
-              <p className="text-xs text-slate-500">Escanee el código QR o copie la clave inferior</p>
-            </div>
-
-            <Field label="Clave PIX Oficial (Chave PIX)">
-              <div className="flex gap-2">
-                <input 
-                  type="text" 
-                  readOnly 
-                  value={pixKey} 
-                  className="input font-mono text-xs bg-slate-100 flex-1"
-                />
-                <button
-                  onClick={() => copyToClipboard(pixKey)}
-                  className="btn btn-primary inline-flex items-center gap-1 text-xs"
-                >
-                  {copied ? <CheckCircle size={14} /> : <Copy size={14} />}
-                  {copied ? 'Copiado' : 'Copiar'}
-                </button>
-              </div>
+          <div className="form-row">
+            <Field label="Fecha Promesa de Pago">
+              <input
+                type="date"
+                className="input"
+                value={logForm.promise_date}
+                onChange={(e) => setLogForm((f) => ({ ...f, promise_date: e.target.value }))}
+              />
             </Field>
-
-            <div className="flex justify-end pt-3 border-t">
-              <button className="btn btn-ghost" onClick={() => setShowPixModal(false)}>
-                Cerrar
-              </button>
-            </div>
+            <Field label="Monto Prometido">
+              <input
+                type="number"
+                step="0.01"
+                className="input"
+                value={logForm.promise_amount}
+                onChange={(e) => setLogForm((f) => ({ ...f, promise_amount: e.target.value }))}
+              />
+            </Field>
           </div>
-        )}
+
+          <Field label="Observaciones / Acuerdo">
+            <textarea
+              className="input"
+              rows={3}
+              value={logForm.notes}
+              onChange={(e) => setLogForm((f) => ({ ...f, notes: e.target.value }))}
+            />
+          </Field>
+        </div>
       </Modal>
     </div>
   )
