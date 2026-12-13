@@ -64,11 +64,26 @@ export const db = {
       .eq('company_id', companyId)
 
     const clientCode = `HPA-C-${String((count || 0) + 1).padStart(4, '0')}`
+    const cleanEmail = clientData.email ? clientData.email.trim().toLowerCase() : null
+
+    // Si ya existe un profile con ese correo, vinculamos user_id desde el nacimiento del cliente
+    let linkedUserId = clientData.user_id || null
+    if (!linkedUserId && cleanEmail) {
+      const { data: existingProfile } = await supabase
+        .from('profiles')
+        .select('id')
+        .ilike('email', cleanEmail)
+        .limit(1)
+        .maybeSingle()
+      if (existingProfile?.id) linkedUserId = existingProfile.id
+    }
 
     const { data, error } = await supabase
       .from('clients')
       .insert({
         ...clientData,
+        email: cleanEmail,
+        user_id: linkedUserId,
         company_id: companyId,
         branch_id: branchId,
         client_code: clientCode,
@@ -88,9 +103,23 @@ export const db = {
   },
 
   async updateClient(id, updates, companyId) {
+    const cleanUpdates = { ...updates }
+    if (cleanUpdates.email) {
+      cleanUpdates.email = cleanUpdates.email.trim().toLowerCase()
+      if (!cleanUpdates.user_id) {
+        const { data: existingProfile } = await supabase
+          .from('profiles')
+          .select('id')
+          .ilike('email', cleanUpdates.email)
+          .limit(1)
+          .maybeSingle()
+        if (existingProfile?.id) cleanUpdates.user_id = existingProfile.id
+      }
+    }
+
     const { data, error } = await supabase
       .from('clients')
-      .update(updates)
+      .update(cleanUpdates)
       .eq('id', id)
       .eq('company_id', companyId)
       .select()
@@ -99,15 +128,53 @@ export const db = {
     return data
   },
 
-  // Resuelve el registro de `clients` vinculado a un usuario del Portal (auth.uid())
-  async getClientByUserId(userId) {
-    const { data, error } = await supabase
-      .from('clients')
-      .select('id, first_name, last_name, client_code')
-      .eq('user_id', userId)
-      .maybeSingle()
-    if (error) throw new Error(error.message)
-    return data
+  // Resuelve el registro de `clients` vinculado a un usuario del Portal (por user_id o auto-enlace por email)
+  async getClientByUserId(userId, email = null) {
+    if (!userId && !email) return null
+
+    if (userId) {
+      const { data, error } = await supabase
+        .from('clients')
+        .select('id, first_name, last_name, client_code, email, phone_primary, status')
+        .eq('user_id', userId)
+        .maybeSingle()
+      if (error) throw new Error(error.message)
+      if (data) return data
+    }
+
+    // Respaldo: si fue creado por el admin con su correo pero user_id estaba NULL, auto-vincular
+    let targetEmail = email ? email.trim().toLowerCase() : null
+    if (!targetEmail && userId) {
+      const { data: prof } = await supabase
+        .from('profiles')
+        .select('email')
+        .eq('id', userId)
+        .maybeSingle()
+      targetEmail = prof?.email ? prof.email.trim().toLowerCase() : null
+    }
+
+    if (targetEmail) {
+      const { data: byEmail, error: emailErr } = await supabase
+        .from('clients')
+        .select('id, first_name, last_name, client_code, email, phone_primary, status, user_id')
+        .ilike('email', targetEmail)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle()
+
+      if (emailErr) throw new Error(emailErr.message)
+      if (byEmail) {
+        if (userId && !byEmail.user_id) {
+          await supabase
+            .from('clients')
+            .update({ user_id: userId })
+            .eq('id', byEmail.id)
+        }
+        return byEmail
+      }
+    }
+
+    return null
   },
 
   // ── LOAN APPLICATIONS ────────────────────────────────────
