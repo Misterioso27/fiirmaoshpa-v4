@@ -1,298 +1,481 @@
-import { useState, useEffect, useCallback } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useState, useEffect, useCallback, useMemo } from 'react'
+import { Link } from 'react-router-dom'
 import {
-  Users, TrendingUp, CreditCard, AlertTriangle,
-  Megaphone, MessageCircle, Plus, ArrowRight
+  Users,
+  Landmark,
+  TrendingUp,
+  Megaphone,
+  MessageCircle,
+  RefreshCw,
+  Plus,
+  ArrowUpRight,
+  BarChart3,
+  PieChart,
 } from 'lucide-react'
-import { supabase, db, fmt, fmtDate } from '@/lib/supabase'
-import { StatusBadge, Empty, Spinner } from '@/components/ui'
+import { supabase, fmt, fmtDate } from '@/lib/supabase'
+import { Spinner } from '@/components/ui'
 import useAuthStore from '@/store/auth'
 
 const WHATSAPP_NUMBER = '5511945499699'
 
-function buildWhatsAppUrl(text) {
-  return `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(text)}`
+function buildDashboardWhatsAppUrl(stats) {
+  const msg = `Hola FIIRMAOSHPA, resumen del Dashboard General: ${stats.clientsCount} clientes, ${stats.loansCount} préstamos, ${stats.investmentsCount} inversiones y ${stats.adsCount} campañas.`
+  return `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(msg)}`
+}
+
+function DonutRing({ segments, centerLabel, centerSub }) {
+  const radius = 58
+  const circumference = 2 * Math.PI * radius
+  const total = segments.reduce((acc, s) => acc + (Number(s.value) || 0), 0)
+
+  let offsetAcc = 0
+
+  return (
+    <div className="flex flex-col sm:flex-row items-center gap-6">
+      <div className="relative w-40 h-40 flex-shrink-0 flex items-center justify-center">
+        <svg viewBox="0 0 150 150" className="w-full h-full -rotate-90">
+          <circle
+            cx="75"
+            cy="75"
+            r={radius}
+            fill="none"
+            stroke="#E2E8F0"
+            strokeWidth="16"
+          />
+          {total > 0 &&
+            segments.map((seg) => {
+              const val = Number(seg.value) || 0
+              if (val <= 0) return null
+              const fraction = val / total
+              const dashLength = fraction * circumference
+              const dashGap = Math.max(0, circumference - dashLength)
+              const currentOffset = -offsetAcc
+              offsetAcc += dashLength
+
+              return (
+                <circle
+                  key={seg.label}
+                  cx="75"
+                  cy="75"
+                  r={radius}
+                  fill="none"
+                  stroke={seg.color}
+                  strokeWidth="16"
+                  strokeDasharray={`${dashLength} ${dashGap}`}
+                  strokeDashoffset={currentOffset}
+                  strokeLinecap="butt"
+                />
+              )
+            })}
+        </svg>
+        <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-3 pointer-events-none">
+          <span className="text-lg font-bold text-slate-900 font-numeric leading-tight">
+            {centerLabel}
+          </span>
+          <span className="text-[10px] font-medium text-slate-500 uppercase tracking-wide mt-0.5">
+            {centerSub}
+          </span>
+        </div>
+      </div>
+
+      <div className="flex-1 w-full space-y-2.5">
+        {segments.map((seg) => {
+          const val = Number(seg.value) || 0
+          const pct = total > 0 ? Math.round((val / total) * 100) : 0
+          return (
+            <div key={seg.label} className="flex items-center justify-between text-xs gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className="w-3 h-3 rounded-full flex-shrink-0"
+                  style={{ backgroundColor: seg.color }}
+                />
+                <span className="font-medium text-slate-700 truncate">{seg.label}</span>
+              </div>
+              <div className="flex items-center gap-2 flex-shrink-0 font-numeric">
+                <span className="font-semibold text-slate-900">{val}</span>
+                <span className="text-slate-400">({pct}%)</span>
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+function ColumnBarChart({ bars }) {
+  const maxVal = Math.max(1, ...bars.map((b) => Number(b.value) || 0))
+
+  return (
+    <div className="h-48 flex items-end justify-around gap-3 pt-6 pb-2 px-2 border-b border-slate-200">
+      {bars.map((bar) => {
+        const val = Number(bar.value) || 0
+        const heightPct = Math.max(6, Math.round((val / maxVal) * 100))
+        return (
+          <div
+            key={bar.label}
+            className="flex-1 max-w-[84px] h-full flex flex-col items-center justify-end gap-1.5 group"
+          >
+            <span className="text-xs font-bold text-slate-800 font-numeric">
+              {val}
+            </span>
+            <div className="w-full flex-1 flex items-end">
+              <div
+                className="w-full rounded-t-lg transition-all duration-300"
+                style={{
+                  height: `${heightPct}%`,
+                  background: bar.gradient || bar.color,
+                  minHeight: '8px',
+                }}
+                title={`${bar.label}: ${val}`}
+              />
+            </div>
+            <span className="text-[11px] font-medium text-slate-600 truncate w-full text-center pt-1">
+              {bar.label}
+            </span>
+          </div>
+        )
+      })}
+    </div>
+  )
 }
 
 export default function Dashboard() {
   const { user } = useAuthStore()
-  const navigate = useNavigate()
   const companyId = user?.company?.id || 'a0000000-0000-4000-8000-000000000001'
-  const isClient  = user?.role?.code === 'client'
+  const isClient = user?.role?.code === 'client'
+  const clientId = isClient ? user?.client?.id || null : null
 
   const [loading, setLoading] = useState(true)
-  const [clientId, setClientId] = useState(user?.client?.id || null)
+  const [recentApps, setRecentApps] = useState([])
   const [stats, setStats] = useState({
     clientsCount: 0,
     loansCount: 0,
+    loanBalance: 0,
     investmentsCount: 0,
-    overdueCount: 0,
-    bannersCount: 0,
+    investmentPrincipal: 0,
+    adsCount: 0,
+    approvedAppsCount: 0,
+    pendingAppsCount: 0,
   })
-  const [recentItems, setRecentItems] = useState([])
-
-  useEffect(() => {
-    setClientId(user?.client?.id || null)
-    if (isClient && !user?.client?.id && user?.id) {
-      db.getClientByUserId(user.id, user?.email)
-        .then((c) => {
-          if (c?.id) setClientId(c.id)
-        })
-        .catch(() => {})
-    }
-  }, [isClient, user?.id, user?.email, user?.client?.id])
 
   const loadDashboard = useCallback(async () => {
     if (!companyId) return
     setLoading(true)
+
     try {
-      if (isClient) {
-        let loansData = []
-        let invsData = []
-        let appsData = []
-        let bannersData = []
+      let clientsQ = supabase
+        .from('clients')
+        .select('id', { count: 'exact', head: true })
+        .eq('company_id', companyId)
 
-        if (clientId) {
-          const [{ data: lns }, { data: ivs }, { data: apps }] = await Promise.all([
-            supabase
-              .from('loans')
-              .select('id, loan_code, balance_total, currency, status, created_at')
-              .eq('company_id', companyId)
-              .eq('client_id', clientId)
-              .order('created_at', { ascending: false })
-              .limit(10),
-            supabase
-              .from('investments')
-              .select('id, investment_code, current_balance, principal_amount, currency, status, created_at')
-              .eq('company_id', companyId)
-              .eq('client_id', clientId)
-              .order('created_at', { ascending: false })
-              .limit(10),
-            supabase
-              .from('loan_applications')
-              .select('id, application_code, amount_requested, currency, status, created_at')
-              .eq('company_id', companyId)
-              .eq('client_id', clientId)
-              .order('created_at', { ascending: false })
-              .limit(10),
-          ])
-          loansData = lns || []
-          invsData = ivs || []
-          appsData = apps || []
-        }
+      let loansQ = supabase
+        .from('loans')
+        .select('id, principal_amount, balance_total, status')
+        .eq('company_id', companyId)
 
-        if (user?.email) {
-          const { data: bns } = await supabase
-            .from('ad_banners')
-            .select('id, company_name, advertiser_name, status, created_at')
-            .eq('advertiser_email', user.email)
-            .order('created_at', { ascending: false })
-            .limit(10)
-          bannersData = bns || []
-        }
+      let invsQ = supabase
+        .from('investments')
+        .select('id, principal_amount, current_balance, status')
+        .eq('company_id', companyId)
 
-        setStats({
-          clientsCount: 1,
-          loansCount: loansData.length + appsData.length,
-          investmentsCount: invsData.length,
-          overdueCount: loansData.filter((l) => l.status === 'overdue').length,
-          bannersCount: bannersData.length,
-        })
+      let adsQ = supabase
+        .from('advertising_campaigns')
+        .select('id', { count: 'exact', head: true })
+        .eq('company_id', companyId)
 
-        const merged = [
-          ...appsData.map((a) => ({
-            id: `app-${a.id}`,
-            code: a.application_code || 'Solicitud',
-            title: `Solicitud de Préstamo (${fmt(a.amount_requested, a.currency || 'DOP')})`,
-            status: a.status,
-            date: a.created_at,
-            to: '/loans',
-          })),
-          ...invsData.map((i) => ({
-            id: `inv-${i.id}`,
-            code: i.investment_code || 'Inversión',
-            title: `Inversión (${fmt(i.current_balance ?? i.principal_amount, i.currency || 'DOP')})`,
-            status: i.status,
-            date: i.created_at,
-            to: '/investments',
-          })),
-          ...bannersData.map((b) => ({
-            id: `bn-${b.id}`,
-            code: 'Publicidad',
-            title: b.company_name || b.advertiser_name || 'Anuncio',
-            status: b.status,
-            date: b.created_at,
-            to: '/advertising',
-          })),
-        ].slice(0, 8)
+      let appsQ = supabase
+        .from('loan_applications')
+        .select('id, application_code, requested_amount, currency, status, created_at, client_id, clients(first_name, last_name, full_name)')
+        .eq('company_id', companyId)
+        .order('created_at', { ascending: false })
+        .limit(15)
 
-        setRecentItems(merged)
-      } else {
-        const [
-          { count: clientsCount },
-          { count: loansCount },
-          { count: investmentsCount },
-          { count: overdueCount },
-          { count: bannersCount },
-          { data: latestApps },
-        ] = await Promise.all([
-          supabase.from('clients').select('*', { count: 'exact', head: true }).eq('company_id', companyId),
-          supabase.from('loans').select('*', { count: 'exact', head: true }).eq('company_id', companyId),
-          supabase.from('investments').select('*', { count: 'exact', head: true }).eq('company_id', companyId),
-          supabase.from('loans').select('*', { count: 'exact', head: true }).eq('company_id', companyId).eq('status', 'overdue'),
-          supabase.from('ad_banners').select('*', { count: 'exact', head: true }),
-          supabase
-            .from('loan_applications')
-            .select('id, application_code, amount_requested, currency, status, created_at, clients(first_name, last_name)')
-            .eq('company_id', companyId)
-            .order('created_at', { ascending: false })
-            .limit(6),
-        ])
-
-        setStats({
-          clientsCount: clientsCount || 0,
-          loansCount: loansCount || 0,
-          investmentsCount: investmentsCount || 0,
-          overdueCount: overdueCount || 0,
-          bannersCount: bannersCount || 0,
-        })
-
-        setRecentItems(
-          (latestApps || []).map((a) => ({
-            id: a.id,
-            code: a.application_code || 'SOL',
-            title: `${a.clients?.first_name || ''} ${a.clients?.last_name || ''}`.trim() || 'Solicitud de Préstamo',
-            subtitle: fmt(a.amount_requested, a.currency || 'DOP'),
-            status: a.status,
-            date: a.created_at,
-            to: '/loans',
-          }))
-        )
+      if (isClient && clientId) {
+        loansQ = loansQ.eq('client_id', clientId)
+        invsQ = invsQ.eq('client_id', clientId)
+        appsQ = appsQ.eq('client_id', clientId)
       }
+
+      const [
+        { count: clientsCount },
+        { data: loans },
+        { data: invs },
+        { count: adsCount },
+        { data: apps },
+      ] = await Promise.all([
+        clientsQ,
+        loansQ.limit(500),
+        invsQ.limit(500),
+        adsQ,
+        appsQ,
+      ])
+
+      const lList = loans || []
+      const iList = invs || []
+      const aList = apps || []
+
+      const loanBalance = lList.reduce(
+        (acc, l) => acc + (parseFloat(l.balance_total ?? l.principal_amount) || 0),
+        0
+      )
+      const investmentPrincipal = iList.reduce(
+        (acc, i) => acc + (parseFloat(i.principal_amount ?? i.current_balance) || 0),
+        0
+      )
+
+      const approvedAppsCount = aList.filter((a) =>
+        ['approved', 'disbursed', 'active'].includes(String(a.status || '').toLowerCase())
+      ).length
+      const pendingAppsCount = aList.filter((a) =>
+        ['submitted', 'in_review', 'pending'].includes(String(a.status || '').toLowerCase())
+      ).length
+
+      setStats({
+        clientsCount: isClient ? (clientId ? 1 : 0) : clientsCount || 0,
+        loansCount: lList.length,
+        loanBalance,
+        investmentsCount: iList.length,
+        investmentPrincipal,
+        adsCount: adsCount || 0,
+        approvedAppsCount,
+        pendingAppsCount,
+      })
+
+      setRecentApps(aList.slice(0, 6))
     } catch (err) {
-      console.error('Error en Dashboard:', err)
+      console.error('Error cargando Dashboard:', err)
     }
+
     setLoading(false)
-  }, [companyId, isClient, clientId, user?.email])
+  }, [companyId, isClient, clientId])
 
   useEffect(() => {
     loadDashboard()
   }, [loadDashboard])
 
-  const waMessage = `Hola FIIRMAOSHPA, soy ${user?.full_name || user?.email || 'Usuario'} (${user?.client?.client_code || 'Portal'}). Necesito asistencia / confirmación.`
+  const columnBars = useMemo(
+    () => [
+      {
+        label: 'Clientes',
+        value: stats.clientsCount,
+        gradient: 'linear-gradient(180deg, #D4AF6A 0%, #C9A84C 100%)',
+      },
+      {
+        label: 'Préstamos',
+        value: stats.loansCount,
+        gradient: 'linear-gradient(180deg, #1E3A5F 0%, #0D0D0D 100%)',
+      },
+      {
+        label: 'Inversiones',
+        value: stats.investmentsCount,
+        gradient: 'linear-gradient(180deg, #10B981 0%, #047857 100%)',
+      },
+      {
+        label: 'Publicidad',
+        value: stats.adsCount,
+        gradient: 'linear-gradient(180deg, #F59E0B 0%, #B45309 100%)',
+      },
+    ],
+    [stats]
+  )
+
+  const ringSegments = useMemo(
+    () => [
+      { label: 'Préstamos', value: stats.loansCount, color: '#0D0D0D' },
+      { label: 'Inversiones', value: stats.investmentsCount, color: '#C9A84C' },
+      { label: 'Campañas', value: stats.adsCount, color: '#10B981' },
+      { label: 'Solicitudes Recientes', value: recentApps.length, color: '#3B82F6' },
+    ],
+    [stats, recentApps.length]
+  )
+
+  const totalOperations =
+    stats.loansCount + stats.investmentsCount + stats.adsCount + recentApps.length
 
   return (
     <div className="space-y-5 animate-fade-in">
+      {/* Encabezado */}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
-          <h2 className="text-xl font-bold text-hpa-slate-9">
-            {isClient ? `Bienvenido, ${user?.full_name || 'Cliente'}` : 'Dashboard General'}
-          </h2>
-          <p className="text-xs text-hpa-slate-5 mt-0.5">
-            {isClient
-              ? 'Gestiona tus préstamos, inversiones, publicidad y contacto por WhatsApp'
-              : 'Resumen operativo en tiempo real de clientes, cartera, inversiones y publicidad'}
+          <h2 className="text-xl font-bold text-slate-900">Dashboard General</h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Resumen operativo en tiempo real de clientes, cartera, inversiones y publicidad
           </p>
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={loadDashboard}
+            disabled={loading}
+            className="btn btn-ghost btn-sm"
+            title="Actualizar métricas"
+          >
+            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+          </button>
+
           <a
-            href={buildWhatsAppUrl(waMessage)}
+            href={buildDashboardWhatsAppUrl(stats)}
             target="_blank"
             rel="noopener noreferrer"
-            className="btn btn-ghost text-emerald-700"
+            className="btn btn-ghost btn-sm text-emerald-700 border border-emerald-200 bg-emerald-50/50 hover:bg-emerald-50"
           >
             <MessageCircle size={14} /> WhatsApp
           </a>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => navigate('/loans')}
-          >
-            <Plus size={14} /> {isClient ? 'Solicitar Préstamo' : 'Ir a Préstamos'}
-          </button>
+
+          {!isClient && (
+            <Link to="/loans" className="btn btn-primary btn-sm">
+              <Plus size={14} /> Ir a Préstamos
+            </Link>
+          )}
         </div>
       </div>
 
       {loading ? (
-        <div className="card py-12 text-center">
-          <Spinner size={22} className="mx-auto" />
+        <div className="card p-12 text-center">
+          <Spinner size={24} className="mx-auto" />
         </div>
       ) : (
         <>
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            {!isClient && (
-              <div className="card p-4 cursor-pointer hover:border-blue-300" onClick={() => navigate('/clients')}>
-                <div className="flex items-center justify-between text-xs text-hpa-slate-5">
-                  <span>Clientes</span>
-                  <Users size={15} />
+          {/* 4 KPIs superiores */}
+          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <Link to={isClient ? '/dashboard' : '/clients'} className="card p-4 hover:border-amber-400/60 transition-colors">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-slate-500">Clientes</span>
+                <Users size={16} className="text-slate-400" />
+              </div>
+              <p className="text-2xl font-bold text-slate-900 font-numeric mt-2">
+                {stats.clientsCount}
+              </p>
+            </Link>
+
+            <Link to="/loans" className="card p-4 hover:border-amber-400/60 transition-colors">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-slate-500">Préstamos</span>
+                <Landmark size={16} className="text-slate-400" />
+              </div>
+              <p className="text-2xl font-bold text-slate-900 font-numeric mt-2">
+                {stats.loansCount}
+              </p>
+              <p className="text-[11px] text-slate-500 font-numeric mt-1">
+                Saldo: {fmt(stats.loanBalance, 'DOP')}
+              </p>
+            </Link>
+
+            <Link to="/investments" className="card p-4 hover:border-amber-400/60 transition-colors">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-slate-500">Inversiones</span>
+                <TrendingUp size={16} className="text-emerald-600" />
+              </div>
+              <p className="text-2xl font-bold text-slate-900 font-numeric mt-2">
+                {stats.investmentsCount}
+              </p>
+              <p className="text-[11px] text-emerald-700 font-numeric mt-1">
+                Capital: {fmt(stats.investmentPrincipal, 'DOP')}
+              </p>
+            </Link>
+
+            <Link to="/advertising" className="card p-4 hover:border-amber-400/60 transition-colors">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-slate-500">Publicidad</span>
+                <Megaphone size={16} className="text-amber-600" />
+              </div>
+              <p className="text-2xl font-bold text-slate-900 font-numeric mt-2">
+                {stats.adsCount}
+              </p>
+            </Link>
+          </div>
+
+          {/* Gráficos de Columnas y Anillo/Círculo */}
+          <div className="grid lg:grid-cols-2 gap-4">
+            <div className="card p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                    <BarChart3 size={16} style={{ color: '#C9A84C' }} />
+                    Métricas por Módulo (Columnas)
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Comparativa visual de registros activos por área
+                  </p>
                 </div>
-                <p className="text-2xl font-bold text-hpa-slate-9 mt-2">{stats.clientsCount}</p>
               </div>
-            )}
-
-            <div className="card p-4 cursor-pointer hover:border-blue-300" onClick={() => navigate('/loans')}>
-              <div className="flex items-center justify-between text-xs text-hpa-slate-5">
-                <span>{isClient ? 'Mis Préstamos / Solicitudes' : 'Préstamos'}</span>
-                <CreditCard size={15} />
-              </div>
-              <p className="text-2xl font-bold text-hpa-slate-9 mt-2">{stats.loansCount}</p>
+              <ColumnBarChart bars={columnBars} />
             </div>
 
-            <div className="card p-4 cursor-pointer hover:border-blue-300" onClick={() => navigate('/investments')}>
-              <div className="flex items-center justify-between text-xs text-hpa-slate-5">
-                <span>{isClient ? 'Mis Inversiones' : 'Inversiones'}</span>
-                <TrendingUp size={15} />
+            <div className="card p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                    <PieChart size={16} style={{ color: '#C9A84C' }} />
+                    Distribución Operativa (Círculo / Anillo)
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Proporción entre cartera, inversiones, campañas y solicitudes
+                  </p>
+                </div>
               </div>
-              <p className="text-2xl font-bold text-hpa-slate-9 mt-2">{stats.investmentsCount}</p>
-            </div>
-
-            <div className="card p-4 cursor-pointer hover:border-blue-300" onClick={() => navigate('/advertising')}>
-              <div className="flex items-center justify-between text-xs text-hpa-slate-5">
-                <span>{isClient ? 'Mi Publicidad' : 'Publicidad'}</span>
-                <Megaphone size={15} />
+              <div className="pt-2">
+                <DonutRing
+                  segments={ringSegments}
+                  centerLabel={totalOperations}
+                  centerSub="Registros"
+                />
               </div>
-              <p className="text-2xl font-bold text-hpa-slate-9 mt-2">{stats.bannersCount}</p>
             </div>
           </div>
 
-          <div className="card p-4">
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="text-sm font-bold text-hpa-slate-9">
-                {isClient ? 'Actividad Reciente de tu Cuenta' : 'Últimas Solicitudes de Préstamo'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => navigate(isClient ? '/loans' : '/loans')}
-                className="text-xs text-blue-700 hover:underline inline-flex items-center gap-1"
+          {/* Últimas Solicitudes de Préstamo */}
+          <div className="card p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900">Últimas Solicitudes de Préstamo</h3>
+              <Link
+                to="/loans"
+                className="inline-flex items-center gap-1 text-xs font-semibold hover:underline"
+                style={{ color: '#9C7B2E' }}
               >
-                Ver todo <ArrowRight size={12} />
-              </button>
+                Ver todo <ArrowUpRight size={13} />
+              </Link>
             </div>
 
-            {recentItems.length === 0 ? (
-              <Empty
-                icon={AlertTriangle}
-                title="Sin actividad reciente"
-                desc="Aquí aparecerán los movimientos y solicitudes más recientes."
-              />
+            {recentApps.length === 0 ? (
+              <p className="text-xs text-slate-500 py-4">No hay solicitudes recientes registradas.</p>
             ) : (
-              <div className="divide-y">
-                {recentItems.map((it) => (
-                  <div
-                    key={it.id}
-                    onClick={() => navigate(it.to)}
-                    className="py-2.5 flex items-center justify-between gap-3 cursor-pointer hover:bg-hpa-slate-1 px-2 rounded"
-                  >
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-hpa-slate-9 truncate">{it.title}</p>
-                      <p className="text-xs text-hpa-slate-5">
-                        {it.code} {it.subtitle ? `· ${it.subtitle}` : ''} · {fmtDate(it.date)}
-                      </p>
+              <div className="divide-y divide-slate-100">
+                {recentApps.map((app) => {
+                  const clientName =
+                    app.clients?.full_name ||
+                    [app.clients?.first_name, app.clients?.last_name].filter(Boolean).join(' ') ||
+                    'Cliente'
+                  const statusUpper = String(app.status || 'PENDING').toUpperCase()
+                  const isApproved = ['APPROVED', 'DISBURSED', 'ACTIVE'].includes(statusUpper)
+
+                  return (
+                    <div
+                      key={app.id}
+                      className="py-3 flex items-center justify-between gap-3 flex-wrap"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-slate-900 truncate">
+                          {clientName}
+                        </p>
+                        <p className="text-xs text-slate-500 font-numeric">
+                          {app.application_code || 'SOL'} · {fmt(app.requested_amount, app.currency || 'DOP')}
+                          {app.created_at ? ` · ${fmtDate(app.created_at)}` : ''}
+                        </p>
+                      </div>
+
+                      <span
+                        className={`badge ${
+                          isApproved ? 'badge-green' : 'badge-amber'
+                        }`}
+                      >
+                        {statusUpper}
+                      </span>
                     </div>
-                    <StatusBadge status={it.status || 'submitted'} />
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             )}
           </div>
