@@ -11,6 +11,7 @@ import {
   ArrowUpRight,
   BarChart3,
   PieChart,
+  ExternalLink,
 } from 'lucide-react'
 import { supabase, fmt, fmtDate } from '@/lib/supabase'
 import { Spinner } from '@/components/ui'
@@ -21,6 +22,25 @@ const WHATSAPP_NUMBER = '5511945499699'
 function buildDashboardWhatsAppUrl(stats) {
   const msg = `Hola FIIRMAOSHPA, resumen del Dashboard General: ${stats.clientsCount} clientes, ${stats.loansCount} préstamos, ${stats.investmentsCount} inversiones y ${stats.adsCount} campañas.`
   return `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(msg)}`
+}
+
+function buildAdWhatsAppUrl(ad) {
+  const title = ad?.title || ad?.advertiser_name || ad?.space_name || 'Anuncio Activo'
+  const msg = `Hola FIIRMAOSHPA, deseo información sobre: ${title}.`
+  return `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(msg)}`
+}
+
+function isActiveAd(ad) {
+  if (!ad) return false
+  const st = String(ad.status || ad.state || '').toLowerCase()
+  if (['paused', 'pausado', 'cancelled', 'cancelado', 'inactive', 'inactivo', 'expired'].includes(st)) {
+    return false
+  }
+  const today = new Date().toISOString().slice(0, 10)
+  if (ad.end_date && String(ad.end_date).slice(0, 10) < today) {
+    return false
+  }
+  return ['active', 'activo', 'approved', 'aprobado', 'published', 'publicado', ''].includes(st)
 }
 
 function DonutRing({ segments, centerLabel, centerSub }) {
@@ -140,6 +160,22 @@ function ColumnBarChart({ bars }) {
   )
 }
 
+async function fetchWithCompanyFallback(table, selectCols, companyId, extraFilterFn) {
+  let q = supabase.from(table).select(selectCols).limit(500)
+  if (companyId) q = q.eq('company_id', companyId)
+  if (extraFilterFn) q = extraFilterFn(q)
+
+  const res = await q
+  if (!res.error && Array.isArray(res.data) && res.data.length > 0) {
+    return res.data
+  }
+
+  let qFallback = supabase.from(table).select(selectCols).limit(500)
+  if (extraFilterFn) qFallback = extraFilterFn(qFallback)
+  const fallbackRes = await qFallback
+  return !fallbackRes.error && Array.isArray(fallbackRes.data) ? fallbackRes.data : []
+}
+
 export default function Dashboard() {
   const { user } = useAuthStore()
   const companyId = user?.company?.id || 'a0000000-0000-4000-8000-000000000001'
@@ -148,6 +184,7 @@ export default function Dashboard() {
 
   const [loading, setLoading] = useState(true)
   const [recentApps, setRecentApps] = useState([])
+  const [activeBanners, setActiveBanners] = useState([])
   const [stats, setStats] = useState({
     clientsCount: 0,
     loansCount: 0,
@@ -155,94 +192,65 @@ export default function Dashboard() {
     investmentsCount: 0,
     investmentPrincipal: 0,
     adsCount: 0,
-    approvedAppsCount: 0,
-    pendingAppsCount: 0,
   })
 
   const loadDashboard = useCallback(async () => {
-    if (!companyId) return
     setLoading(true)
 
     try {
-      let clientsQ = supabase
-        .from('clients')
-        .select('id', { count: 'exact', head: true })
-        .eq('company_id', companyId)
-
-      let loansQ = supabase
-        .from('loans')
-        .select('id, principal_amount, balance_total, status')
-        .eq('company_id', companyId)
-
-      let invsQ = supabase
-        .from('investments')
-        .select('id, principal_amount, current_balance, status')
-        .eq('company_id', companyId)
-
-      let adsQ = supabase
-        .from('advertising_campaigns')
-        .select('id', { count: 'exact', head: true })
-        .eq('company_id', companyId)
-
-      let appsQ = supabase
-        .from('loan_applications')
-        .select('id, application_code, requested_amount, currency, status, created_at, client_id, clients(first_name, last_name, full_name)')
-        .eq('company_id', companyId)
-        .order('created_at', { ascending: false })
-        .limit(15)
-
-      if (isClient && clientId) {
-        loansQ = loansQ.eq('client_id', clientId)
-        invsQ = invsQ.eq('client_id', clientId)
-        appsQ = appsQ.eq('client_id', clientId)
-      }
-
-      const [
-        { count: clientsCount },
-        { data: loans },
-        { data: invs },
-        { count: adsCount },
-        { data: apps },
-      ] = await Promise.all([
-        clientsQ,
-        loansQ.limit(500),
-        invsQ.limit(500),
-        adsQ,
-        appsQ,
+      const [clientsData, loansData, invsData, adsData, appsData] = await Promise.all([
+        fetchWithCompanyFallback('clients', 'id', isClient ? null : companyId),
+        fetchWithCompanyFallback(
+          'loans',
+          'id, principal_amount, balance_total, status, client_id',
+          companyId,
+          isClient && clientId ? (q) => q.eq('client_id', clientId) : null
+        ),
+        fetchWithCompanyFallback(
+          'investments',
+          'id, principal_amount, current_balance, status, client_id',
+          companyId,
+          isClient && clientId ? (q) => q.eq('client_id', clientId) : null
+        ),
+        fetchWithCompanyFallback('advertising_campaigns', '*', companyId),
+        fetchWithCompanyFallback(
+          'loan_applications',
+          'id, application_code, requested_amount, currency, status, created_at, client_id, clients(first_name, last_name, full_name)',
+          companyId,
+          isClient && clientId ? (q) => q.eq('client_id', clientId) : null
+        ),
       ])
 
-      const lList = loans || []
-      const iList = invs || []
-      const aList = apps || []
-
-      const loanBalance = lList.reduce(
+      const loanBalance = loansData.reduce(
         (acc, l) => acc + (parseFloat(l.balance_total ?? l.principal_amount) || 0),
         0
       )
-      const investmentPrincipal = iList.reduce(
+      const investmentPrincipal = invsData.reduce(
         (acc, i) => acc + (parseFloat(i.principal_amount ?? i.current_balance) || 0),
         0
       )
 
-      const approvedAppsCount = aList.filter((a) =>
-        ['approved', 'disbursed', 'active'].includes(String(a.status || '').toLowerCase())
-      ).length
-      const pendingAppsCount = aList.filter((a) =>
-        ['submitted', 'in_review', 'pending'].includes(String(a.status || '').toLowerCase())
-      ).length
+      const sortedApps = [...appsData].sort(
+        (a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0)
+      )
 
-      setStats({
-        clientsCount: isClient ? (clientId ? 1 : 0) : clientsCount || 0,
-        loansCount: lList.length,
-        loanBalance,
-        investmentsCount: iList.length,
-        investmentPrincipal,
-        adsCount: adsCount || 0,
-        approvedAppsCount,
-        pendingAppsCount,
+      const liveAds = adsData.filter(isActiveAd)
+      const dashboardPriorityAds = liveAds.filter((a) => {
+        const text = `${a.space_name || ''} ${a.slot || ''} ${a.position || ''} ${a.title || ''}`.toLowerCase()
+        return text.includes('dashboard') || text.includes('principal') || text.includes('banner')
       })
 
-      setRecentApps(aList.slice(0, 6))
+      setStats({
+        clientsCount: isClient ? (clientId ? 1 : 0) : clientsData.length,
+        loansCount: loansData.length,
+        loanBalance,
+        investmentsCount: invsData.length,
+        investmentPrincipal,
+        adsCount: adsData.length,
+      })
+
+      setRecentApps(sortedApps.slice(0, 6))
+      setActiveBanners(dashboardPriorityAds.length > 0 ? dashboardPriorityAds : liveAds)
     } catch (err) {
       console.error('Error cargando Dashboard:', err)
     }
@@ -253,6 +261,8 @@ export default function Dashboard() {
   useEffect(() => {
     loadDashboard()
   }, [loadDashboard])
+
+  const primaryBanner = activeBanners[0] || null
 
   const columnBars = useMemo(
     () => [
@@ -295,6 +305,69 @@ export default function Dashboard() {
 
   return (
     <div className="space-y-5 animate-fade-in">
+      {/* Banner Activo encima del Dashboard */}
+      {primaryBanner && (
+        <div
+          className="rounded-xl px-4 py-3 flex items-center justify-between gap-3 flex-wrap shadow-sm"
+          style={{
+            background: 'linear-gradient(90deg, #080808 0%, #141414 70%, #1F1A0C 100%)',
+            border: '1px solid rgba(201, 168, 76, 0.45)',
+            color: '#FFFFFF',
+          }}
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <span
+              className="px-2.5 py-1 rounded-lg text-xs font-bold flex-shrink-0"
+              style={{
+                background: 'rgba(201, 168, 76, 0.16)',
+                color: '#D4AF6A',
+                border: '1px solid rgba(201, 168, 76, 0.35)',
+              }}
+            >
+              {primaryBanner.badge_text || 'ACTIVO'}
+            </span>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-sm font-bold text-white truncate">
+                  {primaryBanner.title || primaryBanner.advertiser_name || 'Anuncio Activo'}
+                </span>
+                {primaryBanner.subtitle && (
+                  <span className="text-xs truncate" style={{ color: '#D4AF6A' }}>
+                    · {primaryBanner.subtitle}
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-white/70 truncate">
+                {primaryBanner.space_name || 'Banner Principal'}
+                {primaryBanner.amount ? ` · ${fmt(primaryBanner.amount, primaryBanner.currency || 'DOP')}` : ''}
+                {primaryBanner.start_date || primaryBanner.end_date
+                  ? ` · Vigencia: ${String(primaryBanner.start_date || '').slice(0, 10)} al ${String(primaryBanner.end_date || '').slice(0, 10)}`
+                  : ''}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 flex-shrink-0">
+            <a
+              href={buildAdWhatsAppUrl(primaryBanner)}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn btn-sm font-semibold"
+              style={{ background: '#16A34A', color: '#FFFFFF' }}
+            >
+              <MessageCircle size={13} /> WhatsApp
+            </a>
+            <Link
+              to="/advertising"
+              className="btn btn-sm font-semibold"
+              style={{ background: '#C9A84C', color: '#080808' }}
+            >
+              Publicidad <ExternalLink size={12} />
+            </Link>
+          </div>
+        </div>
+      )}
+
       {/* Encabezado */}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
