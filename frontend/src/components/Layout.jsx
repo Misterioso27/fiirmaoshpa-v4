@@ -22,6 +22,7 @@ import {
 import { clsx } from 'clsx'
 import useAuthStore from '@/store/auth'
 import CurrencyTicker from '@/components/CurrencyTicker'
+import NotificationBell from '@/components/NotificationBell'
 
 const WHATSAPP_NUMBER = '5511945499699'
 
@@ -52,12 +53,18 @@ export default function Layout() {
   const navigate = useNavigate()
   const { user, logout, hasPermission, preferences } = useAuthStore()
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [loggingOut, setLoggingOut] = useState(false)
 
   const allowedNav = NAV_ITEMS.filter((item) => hasPermission(item.module, 'view'))
 
   async function handleLogout() {
-    await logout()
-    navigate('/login', { replace: true })
+    if (loggingOut) return
+    setLoggingOut(true)
+    try {
+      await logout()
+    } finally {
+      navigate('/login', { replace: true })
+    }
   }
 
   return (
@@ -171,10 +178,11 @@ export default function Layout() {
           <button
             type="button"
             onClick={handleLogout}
-            className="flex items-center justify-center gap-2 w-full py-2 px-3 rounded-lg text-xs font-medium hover:bg-white/10 transition-colors cursor-pointer"
+            disabled={loggingOut}
+            className="flex items-center justify-center gap-2 w-full py-2 px-3 rounded-lg text-xs font-medium hover:bg-white/10 transition-colors cursor-pointer disabled:opacity-60"
             style={{ color: 'rgba(255,255,255,0.75)' }}
           >
-            <LogOut size={14} /> Cerrar sesión
+            <LogOut size={14} /> {loggingOut ? 'Cerrando sesión...' : 'Cerrar sesión'}
           </button>
         </div>
       </aside>
@@ -202,7 +210,10 @@ export default function Layout() {
             </span>
           </div>
 
-          <CurrencyTicker />
+          <div className="flex items-center gap-2.5">
+            <CurrencyTicker />
+            <NotificationBell />
+          </div>
         </header>
 
         <main className="flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto">
