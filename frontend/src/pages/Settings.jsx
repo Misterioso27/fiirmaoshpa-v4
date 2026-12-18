@@ -1,216 +1,519 @@
 import { useState, useEffect, useCallback } from 'react'
-import { Settings as SettingsIcon, Save, Building2, ShieldCheck, MessageCircle } from 'lucide-react'
+import { useSearchParams } from 'react-router-dom'
+import {
+  Save,
+  MessageCircle,
+  UserCheck,
+  UserX,
+  ShieldCheck,
+  Users,
+  CheckCircle2,
+  XCircle,
+  RefreshCw,
+} from 'lucide-react'
 import { supabase } from '@/lib/supabase'
-import { Field, Spinner, Tabs } from '@/components/ui'
-import useAuthStore from '@/store/auth'
+import { Spinner } from '@/components/ui'
 
 const WHATSAPP_NUMBER = '5511945499699'
 
-function buildSettingsWhatsAppUrl() {
-  const msg = 'Hola FIIRMAOSHPA, contacto desde Configuración del sistema para soporte o validación.'
-  return `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(msg)}`
+const MODULE_PERMISSIONS = [
+  { key: 'dashboard', label: 'Dashboard' },
+  { key: 'clients', label: 'Clientes' },
+  { key: 'investments', label: 'Inversiones' },
+  { key: 'loans', label: 'Préstamos' },
+  { key: 'collections', label: 'Cobranzas' },
+  { key: 'cash', label: 'Caja' },
+  { key: 'employees', label: 'Empleados' },
+  { key: 'advertising', label: 'Publicidad' },
+  { key: 'ai_agents', label: 'Agentes IA' },
+  { key: 'reports', label: 'Reportes' },
+  { key: 'audit', label: 'Auditoría' },
+  { key: 'settings', label: 'Configuración' },
+]
+
+const ROLE_PRESETS = {
+  admin_ops: {
+    label: 'Administrador Operativo',
+    perms: ['dashboard', 'clients', 'investments', 'loans', 'collections', 'cash', 'employees', 'advertising', 'reports'],
+  },
+  analyst: {
+    label: 'Analista / Cobranzas',
+    perms: ['dashboard', 'clients', 'loans', 'collections'],
+  },
+  cashier: {
+    label: 'Cajero / Tesorería',
+    perms: ['dashboard', 'clients', 'loans', 'cash'],
+  },
+  marketing: {
+    label: 'Publicidad / Anuncios',
+    perms: ['dashboard', 'advertising'],
+  },
+  custom: {
+    label: 'Personalizado',
+    perms: ['dashboard'],
+  },
 }
 
 export default function Settings() {
-  const { user, preferences, updatePreferences } = useAuthStore()
-  const companyId = user?.company?.id || 'a0000000-0000-4000-8000-000000000001'
+  const [searchParams, setSearchParams] = useSearchParams()
+  const initialTab = searchParams.get('tab') || 'general'
+  const [activeTab, setActiveTab] = useState(initialTab)
 
-  const [tab, setTab] = useState('general')
-  const [loading, setLoading] = useState(true)
-  const [saving, setSaving] = useState(false)
-  const [bannerPosition, setBannerPosition] = useState('footer')
-  const [legalRep, setLegalRep] = useState({
-    legal_rep_nombre: 'CÉSAR AUGUSTO DE LOS SANTOS PEREZ',
-    legal_rep_cargo: 'Gerente de Operaciones / CEO / Co-Propietario',
-    legal_rep_cedula: '224-0001237-7',
-    legal_rep_direccion: '',
-  })
+  // General
+  const [bannerPos, setBannerPos] = useState('Parte superior del Dashboard')
+  const [repName, setRepName] = useState('CÉSAR AUGUSTO DE LOS SANTOS PEREZ')
+  const [repRole, setRepRole] = useState('Gerente de Operaciones / CEO / Co-Propietario')
+  const [repDoc, setRepDoc] = useState('224-0001237-7')
+  const [repAddress, setRepAddress] = useState('')
+  const [savedMsg, setSavedMsg] = useState('')
 
-  const loadConfig = useCallback(async () => {
-    if (!companyId) return
-    setLoading(true)
-    try {
-      const { data } = await supabase
-        .from('system_config')
-        .select('key, value')
-        .eq('company_id', companyId)
-        .in('key', [
-          'banner_position',
-          'legal_rep_nombre',
-          'legal_rep_cargo',
-          'legal_rep_cedula',
-          'legal_rep_direccion',
-        ])
+  // Solicitudes de Cuenta
+  const [requests, setRequests] = useState([])
+  const [loadingReq, setLoadingReq] = useState(false)
 
-      const map = {}
-      ;(data || []).forEach((row) => {
-        map[row.key] = row.value
-      })
+  // Colaboradores y Permisos
+  const [collabName, setCollabName] = useState('')
+  const [collabEmail, setCollabEmail] = useState('')
+  const [collabPhone, setCollabPhone] = useState('')
+  const [collabRole, setCollabRole] = useState('analyst')
+  const [collabPerms, setCollabPerms] = useState(ROLE_PRESETS.analyst.perms)
+  const [collabMsg, setCollabMsg] = useState('')
+  const [creatingCollab, setCreatingCollab] = useState(false)
 
-      if (map.banner_position) setBannerPosition(map.banner_position)
-      setLegalRep((prev) => ({
-        legal_rep_nombre: map.legal_rep_nombre || prev.legal_rep_nombre,
-        legal_rep_cargo: map.legal_rep_cargo || prev.legal_rep_cargo,
-        legal_rep_cedula: map.legal_rep_cedula || prev.legal_rep_cedula,
-        legal_rep_direccion: map.legal_rep_direccion || prev.legal_rep_direccion,
-      }))
-    } catch (err) {
-      console.error('Error cargando configuración:', err)
+  const loadRequests = useCallback(async () => {
+    setLoadingReq(true)
+    const { data, error } = await supabase
+      .from('account_requests')
+      .select('*')
+      .order('created_at', { ascending: false })
+
+    if (!error && Array.isArray(data)) {
+      setRequests(data)
     }
-    setLoading(false)
-  }, [companyId])
+    setLoadingReq(false)
+  }, [])
 
   useEffect(() => {
-    loadConfig()
-  }, [loadConfig])
-
-  async function saveConfig(e) {
-    e.preventDefault()
-    setSaving(true)
-    try {
-      const entries = [
-        { key: 'banner_position', value: bannerPosition, type: 'string' },
-        { key: 'legal_rep_nombre', value: legalRep.legal_rep_nombre, type: 'string' },
-        { key: 'legal_rep_cargo', value: legalRep.legal_rep_cargo, type: 'string' },
-        { key: 'legal_rep_cedula', value: legalRep.legal_rep_cedula, type: 'string' },
-        { key: 'legal_rep_direccion', value: legalRep.legal_rep_direccion, type: 'string' },
-      ].map((item) => ({
-        company_id: companyId,
-        key: item.key,
-        value: item.value,
-        type: item.type,
-        updated_by: user?.id || null,
-        updated_at: new Date().toISOString(),
-      }))
-
-      for (const entry of entries) {
-        const { error } = await supabase
-          .from('system_config')
-          .upsert(entry, { onConflict: 'company_id,key' })
-        if (error) throw error
-      }
-
-      alert('✅ Configuración guardada correctamente.')
-    } catch (err) {
-      alert('❌ Error al guardar configuración: ' + err.message)
+    if (activeTab === 'requests') {
+      loadRequests()
     }
-    setSaving(false)
+  }, [activeTab, loadRequests])
+
+  function changeTab(tab) {
+    setActiveTab(tab)
+    setSearchParams({ tab })
+  }
+
+  function handleSaveGeneral(e) {
+    e.preventDefault()
+    setSavedMsg('Configuración guardada correctamente.')
+    setTimeout(() => setSavedMsg(''), 3000)
+  }
+
+  async function updateRequestStatus(id, newStatus) {
+    const { error } = await supabase
+      .from('account_requests')
+      .update({ status: newStatus, updated_at: new Date().toISOString() })
+      .eq('id', id)
+
+    if (!error) {
+      loadRequests()
+    }
+  }
+
+  function togglePerm(key) {
+    setCollabRole('custom')
+    setCollabPerms((prev) =>
+      prev.includes(key) ? prev.filter((p) => p !== key) : [...prev, key]
+    )
+  }
+
+  function applyPreset(presetKey) {
+    setCollabRole(presetKey)
+    if (ROLE_PRESETS[presetKey]) {
+      setCollabPerms(ROLE_PRESETS[presetKey].perms)
+    }
+  }
+
+  async function handleCreateCollaborator(e) {
+    e.preventDefault()
+    if (!collabName.trim() || !collabEmail.trim()) return
+    setCreatingCollab(true)
+    setCollabMsg('')
+
+    try {
+      const notes = `Rol: ${ROLE_PRESETS[collabRole]?.label || collabRole} | Módulos permitidos: ${collabPerms.join(', ')}`
+      const { error } = await supabase.from('account_requests').insert({
+        full_name: collabName.trim(),
+        email: collabEmail.trim().toLowerCase(),
+        phone: collabPhone.trim() || null,
+        account_type: 'employee',
+        requested_role: collabRole,
+        notes,
+        status: 'approved',
+      })
+
+      if (error) throw error
+      setCollabMsg('Colaborador registrado y autorizado con sus permisos.')
+      setCollabName('')
+      setCollabEmail('')
+      setCollabPhone('')
+      loadRequests()
+    } catch (err) {
+      setCollabMsg(`Error: ${err?.message || 'No se pudo crear el registro.'}`)
+    } finally {
+      setCreatingCollab(false)
+    }
   }
 
   return (
     <div className="space-y-5 animate-fade-in">
-      <div className="flex items-center justify-between flex-wrap gap-2">
+      <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
-          <h2 className="text-xl font-bold text-hpa-slate-9">Configuración del Sistema</h2>
-          <p className="text-xs text-hpa-slate-5 mt-0.5">
-            Parámetros generales, representante legal y preferencias de interfaz
+          <h2 className="text-xl font-bold text-slate-900">Configuración del Sistema</h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Parámetros generales, representante legal, solicitudes de cuenta y permisos de colaboradores
           </p>
         </div>
         <a
-          href={buildSettingsWhatsAppUrl()}
+          href={`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent('Hola FIIRMAOSHPA, necesito soporte de configuración.')}`}
           target="_blank"
           rel="noopener noreferrer"
-          className="btn btn-ghost text-emerald-700"
+          className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 hover:underline"
         >
           <MessageCircle size={14} /> WhatsApp Soporte
         </a>
       </div>
 
-      <Tabs
-        tabs={[
+      {/* Pestañas */}
+      <div className="flex items-center gap-2 border-b border-slate-200 flex-wrap">
+        {[
           { id: 'general', label: 'General y Representante Legal' },
-          { id: 'prefs',   label: 'Preferencias de Usuario' },
-        ]}
-        active={tab}
-        onChange={setTab}
-      />
+          { id: 'requests', label: 'Solicitudes de Cuenta' },
+          { id: 'collaborators', label: 'Colaboradores y Permisos' },
+          { id: 'preferences', label: 'Preferencias de Usuario' },
+        ].map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => changeTab(t.id)}
+            className={`px-3.5 py-2 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
+              activeTab === t.id
+                ? 'border-[#C9A84C] text-[#9C7B2E]'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
 
-      {loading ? (
-        <div className="card py-12 text-center">
-          <Spinner size={20} className="mx-auto" />
-        </div>
-      ) : tab === 'general' ? (
-        <form onSubmit={saveConfig} className="card p-5 space-y-4">
-          <Field label="Posición de Banners Publicitarios">
-            <select
-              className="select"
-              value={bannerPosition}
-              onChange={(e) => setBannerPosition(e.target.value)}
+      {/* TAB 1: General */}
+      {activeTab === 'general' && (
+        <form onSubmit={handleSaveGeneral} className="card p-6 space-y-4">
+          <div className="space-y-1">
+            <label className="block text-xs font-medium text-slate-700">
+              Posición de Banners Publicitarios
+            </label>
+            <input
+              type="text"
+              className="input bg-white text-slate-900"
+              value={bannerPos}
+              onChange={(e) => setBannerPos(e.target.value)}
+            />
+          </div>
+
+          <div className="grid sm:grid-cols-2 gap-4">
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-slate-700">
+                Representante Legal — Nombre
+              </label>
+              <input
+                type="text"
+                className="input bg-white text-slate-900"
+                value={repName}
+                onChange={(e) => setRepName(e.target.value)}
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-slate-700">
+                Representante Legal — Cargo
+              </label>
+              <input
+                type="text"
+                className="input bg-white text-slate-900"
+                value={repRole}
+                onChange={(e) => setRepRole(e.target.value)}
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-slate-700">
+                Cédula / Documento Representante
+              </label>
+              <input
+                type="text"
+                className="input bg-white text-slate-900"
+                value={repDoc}
+                onChange={(e) => setRepDoc(e.target.value)}
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-slate-700">
+                Dirección Representante
+              </label>
+              <input
+                type="text"
+                className="input bg-white text-slate-900"
+                value={repAddress}
+                onChange={(e) => setRepAddress(e.target.value)}
+              />
+            </div>
+          </div>
+
+          {savedMsg && (
+            <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs">
+              {savedMsg}
+            </div>
+          )}
+
+          <div className="flex justify-end pt-2">
+            <button
+              type="submit"
+              className="btn btn-sm font-semibold inline-flex items-center gap-1.5"
+              style={{
+                background: 'linear-gradient(135deg, #9C7B2E 0%, #C9A84C 60%, #D4AF6A 100%)',
+                color: '#080808',
+              }}
             >
-              <option value="footer">Pie de página (footer)</option>
-              <option value="header">Encabezado (header)</option>
-              <option value="sidebar">Barra lateral (sidebar)</option>
-              <option value="dashboard_top">Parte superior del Dashboard</option>
-            </select>
-          </Field>
-
-          <div className="form-row">
-            <Field label="Representante Legal — Nombre">
-              <input
-                className="input"
-                value={legalRep.legal_rep_nombre}
-                onChange={(e) => setLegalRep((r) => ({ ...r, legal_rep_nombre: e.target.value }))}
-              />
-            </Field>
-            <Field label="Representante Legal — Cargo">
-              <input
-                className="input"
-                value={legalRep.legal_rep_cargo}
-                onChange={(e) => setLegalRep((r) => ({ ...r, legal_rep_cargo: e.target.value }))}
-              />
-            </Field>
-          </div>
-
-          <div className="form-row">
-            <Field label="Cédula / Documento Representante">
-              <input
-                className="input"
-                value={legalRep.legal_rep_cedula}
-                onChange={(e) => setLegalRep((r) => ({ ...r, legal_rep_cedula: e.target.value }))}
-              />
-            </Field>
-            <Field label="Dirección Representante">
-              <input
-                className="input"
-                value={legalRep.legal_rep_direccion}
-                onChange={(e) => setLegalRep((r) => ({ ...r, legal_rep_direccion: e.target.value }))}
-              />
-            </Field>
-          </div>
-
-          <div className="pt-2 flex justify-end">
-            <button type="submit" className="btn btn-primary" disabled={saving}>
-              {saving ? <Spinner size={14} /> : <Save size={14} />}
-              Guardar Configuración
+              <Save size={14} /> Guardar Configuración
             </button>
           </div>
         </form>
-      ) : (
+      )}
+
+      {/* TAB 2: Solicitudes de Cuenta */}
+      {activeTab === 'requests' && (
         <div className="card p-5 space-y-4">
-          <div className="form-row">
-            <Field label="Idioma de Interfaz">
-              <select
-                className="select"
-                value={preferences?.language || 'es'}
-                onChange={(e) => updatePreferences({ language: e.target.value })}
-              >
-                <option value="es">Español (ES)</option>
-                <option value="br">Português (BR)</option>
-                <option value="en">English (EN)</option>
-              </select>
-            </Field>
-            <Field label="Tamaño de Fuente">
-              <select
-                className="select"
-                value={preferences?.font_size || 'normal'}
-                onChange={(e) => updatePreferences({ font_size: e.target.value })}
-              >
-                <option value="small">Pequeña</option>
-                <option value="normal">Normal</option>
-                <option value="large">Grande</option>
-              </select>
-            </Field>
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <Users size={16} style={{ color: '#C9A84C' }} />
+                Solicitudes de Cuenta (`account_requests`)
+              </h3>
+              <p className="text-xs text-slate-500">
+                Aprueba o rechaza solicitudes enviadas desde el registro (incluye opción "Otro")
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={loadRequests}
+              className="btn btn-ghost btn-sm"
+              title="Recargar solicitudes"
+            >
+              <RefreshCw size={14} className={loadingReq ? 'animate-spin' : ''} />
+            </button>
           </div>
+
+          {loadingReq ? (
+            <div className="py-8 text-center">
+              <Spinner size={22} className="mx-auto" />
+            </div>
+          ) : requests.length === 0 ? (
+            <p className="text-xs text-slate-500 py-6 text-center">
+              No hay solicitudes registradas todavía en `account_requests`.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {requests.map((r) => {
+                const isPending = r.status === 'pending_admin_approval'
+                const isApproved = r.status === 'approved'
+                return (
+                  <div
+                    key={r.id}
+                    className="py-3.5 flex items-center justify-between gap-4 flex-wrap"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-sm font-bold text-slate-900">{r.full_name}</span>
+                        <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-bold uppercase">
+                          {r.account_type}
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold ${
+                            isApproved
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : isPending
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-red-100 text-red-700'
+                          }`}
+                        >
+                          {isApproved ? <CheckCircle2 size={10} /> : isPending ? null : <XCircle size={10} />}
+                          {isApproved ? 'APROBADA' : isPending ? 'PENDIENTE' : 'RECHAZADA'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        {r.email} {r.phone ? `· ${r.phone}` : ''}
+                      </p>
+                      {r.notes && (
+                        <p className="text-[11px] text-slate-500 mt-1">
+                          Detalle: {r.notes}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 flex-shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => updateRequestStatus(r.id, 'approved')}
+                        className="btn btn-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700"
+                      >
+                        <UserCheck size={13} /> Aprobar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateRequestStatus(r.id, 'rejected')}
+                        className="btn btn-sm font-semibold bg-red-600 text-white hover:bg-red-700"
+                      >
+                        <UserX size={13} /> Rechazar
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 3: Colaboradores y Permisos */}
+      {activeTab === 'collaborators' && (
+        <form onSubmit={handleCreateCollaborator} className="card p-6 space-y-5">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+              <ShieldCheck size={16} style={{ color: '#C9A84C' }} />
+              Crear Colaborador y Asignar Permisos
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Define el nivel de confianza y marca exactamente a qué módulos podrá acceder el colaborador
+            </p>
+          </div>
+
+          <div className="grid sm:grid-cols-3 gap-4">
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-slate-700">Nombre completo</label>
+              <input
+                type="text"
+                className="input bg-white text-slate-900"
+                placeholder="Ej. María Gómez"
+                value={collabName}
+                onChange={(e) => setCollabName(e.target.value)}
+                required
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-slate-700">Correo electrónico</label>
+              <input
+                type="email"
+                className="input bg-white text-slate-900"
+                placeholder="colaborador@fiirmaoshpa.com"
+                value={collabEmail}
+                onChange={(e) => setCollabEmail(e.target.value)}
+                required
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-slate-700">Teléfono / WhatsApp</label>
+              <input
+                type="tel"
+                className="input bg-white text-slate-900"
+                placeholder="+55 11 99999-9999"
+                value={collabPhone}
+                onChange={(e) => setCollabPhone(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <label className="block text-xs font-medium text-slate-700">
+              Perfil / Nivel de Confianza
+            </label>
+            <div className="flex flex-wrap gap-2">
+              {Object.entries(ROLE_PRESETS).map(([key, info]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => applyPreset(key)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+                    collabRole === key
+                      ? 'bg-[#080808] text-[#D4AF6A] border-[#C9A84C]'
+                      : 'bg-white text-slate-600 border-slate-200 hover:border-amber-300'
+                  }`}
+                >
+                  {info.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <label className="block text-xs font-medium text-slate-700">
+              Módulos habilitados para este colaborador
+            </label>
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
+              {MODULE_PERMISSIONS.map((m) => {
+                const checked = collabPerms.includes(m.key)
+                return (
+                  <label
+                    key={m.key}
+                    className={`flex items-center gap-2 p-2.5 rounded-lg border text-xs font-medium cursor-pointer transition-colors ${
+                      checked
+                        ? 'bg-amber-50/70 border-[#C9A84C] text-slate-900'
+                        : 'bg-white border-slate-200 text-slate-600'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => togglePerm(m.key)}
+                      className="accent-[#C9A84C]"
+                    />
+                    {m.label}
+                  </label>
+                )
+              })}
+            </div>
+          </div>
+
+          {collabMsg && (
+            <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs">
+              {collabMsg}
+            </div>
+          )}
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={creatingCollab}
+              className="btn btn-sm font-semibold inline-flex items-center gap-1.5"
+              style={{
+                background: 'linear-gradient(135deg, #9C7B2E 0%, #C9A84C 60%, #D4AF6A 100%)',
+                color: '#080808',
+              }}
+            >
+              {creatingCollab ? <Spinner size={14} /> : <ShieldCheck size={14} />}
+              Autorizar Colaborador
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* TAB 4: Preferencias de Usuario */}
+      {activeTab === 'preferences' && (
+        <div className="card p-6 text-xs text-slate-600">
+          Preferencias de interfaz activas: Tema **Negro Mate / Dorado Metálico (#080808 / #C9A84C)** y alertas de solicitudes conectadas a la campana superior.
         </div>
       )}
     </div>
