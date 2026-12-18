@@ -124,11 +124,25 @@ const useAuthStore = create((set, get) => ({
   logout: async () => {
     set({ loading: true, error: null })
     try {
-      await supabase.auth.signOut()
+      await Promise.race([
+        supabase.auth.signOut(),
+        new Promise((resolve) => setTimeout(resolve, 2000)),
+      ])
     } catch (e) {
       console.error('Error al cerrar sesión:', e)
+    } finally {
+      try {
+        Object.keys(localStorage).forEach((k) => {
+          if (k.startsWith('sb-') && k.endsWith('-auth-token')) {
+            localStorage.removeItem(k)
+          }
+        })
+      } catch (_) {}
+      set({ user: null, loading: false, error: null })
+      if (window.location.pathname !== '/login') {
+        window.location.href = '/login'
+      }
     }
-    set({ user: null, loading: false })
   },
 
   hasPermission: (module, action = 'view') => {
