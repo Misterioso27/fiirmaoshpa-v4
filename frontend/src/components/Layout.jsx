@@ -27,19 +27,20 @@ import NotificationBell from '@/components/NotificationBell'
 const WHATSAPP_NUMBER = '5511945499699'
 
 const NAV_ITEMS = [
-  { to: '/dashboard',   label: 'Dashboard',     icon: LayoutDashboard, module: 'dashboard' },
-  { to: '/clients',     label: 'Clientes',      icon: Users,           module: 'clients' },
-  { to: '/investments', label: 'Inversiones',   icon: TrendingUp,      module: 'investments' },
-  { to: '/loans',       label: 'Préstamos',     icon: Landmark,        module: 'loans' },
-  { to: '/collections', label: 'Cobranzas',     icon: PhoneCall,       module: 'collections' },
-  { to: '/cash',        label: 'Caja',          icon: Wallet,          module: 'cash' },
-  { to: '/employees',   label: 'Empleados',     icon: UserCheck,       module: 'employees' },
-  { to: '/advertising', label: 'Publicidad',    icon: Megaphone,       module: 'advertising' },
-  { to: '/ai-agents',   label: 'Agentes IA',    icon: Bot,             module: 'ai' },
-  { to: '/reports',     label: 'Reportes',      icon: BarChart3,       module: 'reports' },
-  { to: '/audit',       label: 'Auditoría',     icon: ShieldCheck,     module: 'audit' },
-  { to: '/import',      label: 'Importar CSV',  icon: Upload,          module: 'settings' },
-  { to: '/settings',    label: 'Configuración', icon: Settings,        module: 'settings' },
+  { to: '/dashboard',   label: 'Dashboard',               icon: LayoutDashboard, module: 'dashboard' },
+  { to: '/clients',     label: 'Clientes',                icon: Users,           module: 'clients' },
+  { to: '/investments', label: 'Inversiones',             icon: TrendingUp,      module: 'investments' },
+  { to: '/loans',       label: 'Préstamos',               icon: Landmark,        module: 'loans' },
+  { to: '/collections', label: 'Cobranzas',               icon: PhoneCall,       module: 'collections' },
+  { to: '/cash',        label: 'Caja',                    icon: Wallet,          module: 'cash' },
+  { to: '/employees',   label: 'Empleados',               icon: UserCheck,       module: 'employees' },
+  { to: '/advertising', label: 'Publicidad / Anuncios',     icon: Megaphone,       module: 'advertising' },
+  { to: '/ai-agents',   label: 'Agentes IA',              icon: Bot,             module: 'ai' },
+  { to: '/reports',     label: 'Amortización / Reportes', icon: BarChart3,       module: 'reports' },
+  { to: '/audit',       label: 'Auditoría',               icon: ShieldCheck,     module: 'audit' },
+  { to: '/import',      label: 'Importar CSV',            icon: Upload,          module: 'settings' },
+  { to: '/settings',    label: 'Configuración',           icon: Settings,        module: 'settings' },
+  { to: '/settings?tab=preferences', label: 'Ajustes y Perfil', icon: Settings, module: 'client_settings', clientOnly: true },
 ]
 
 function buildSupportWhatsAppUrl(user) {
