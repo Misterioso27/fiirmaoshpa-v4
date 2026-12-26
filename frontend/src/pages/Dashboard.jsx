@@ -12,6 +12,8 @@ import {
   BarChart3,
   PieChart,
   ExternalLink,
+  Settings,
+  FileSpreadsheet,
 } from 'lucide-react'
 import { supabase, fmt, fmtDate } from '@/lib/supabase'
 import { Spinner } from '@/components/ui'
@@ -19,7 +21,12 @@ import useAuthStore from '@/store/auth'
 
 const WHATSAPP_NUMBER = '5511945499699'
 
-function buildDashboardWhatsAppUrl(stats) {
+function buildDashboardWhatsAppUrl(stats, isClient, user) {
+  if (isClient) {
+    const who = user?.full_name || user?.email || 'Cliente'
+    const msg = `Hola FIIRMAOSHPA, consulta sobre mi cuenta (${who}): ${stats.loansCount} préstamos, ${stats.investmentsCount} inversiones.`
+    return `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(msg)}`
+  }
   const msg = `Hola FIIRMAOSHPA, resumen del Dashboard General: ${stats.clientsCount} clientes, ${stats.loansCount} préstamos, ${stats.investmentsCount} inversiones y ${stats.adsCount} campañas.`
   return `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(msg)}`
 }
@@ -160,7 +167,13 @@ function ColumnBarChart({ bars }) {
   )
 }
 
-async function fetchWithCompanyFallback(table, selectCols, companyId, extraFilterFn) {
+async function fetchWithCompanyFallback(
+  table,
+  selectCols,
+  companyId,
+  extraFilterFn,
+  allowGlobalFallback = true
+) {
   let q = supabase.from(table).select(selectCols).limit(500)
   if (companyId) q = q.eq('company_id', companyId)
   if (extraFilterFn) q = extraFilterFn(q)
@@ -168,6 +181,10 @@ async function fetchWithCompanyFallback(table, selectCols, companyId, extraFilte
   const res = await q
   if (!res.error && Array.isArray(res.data) && res.data.length > 0) {
     return res.data
+  }
+
+  if (!allowGlobalFallback) {
+    return !res.error && Array.isArray(res.data) ? res.data : []
   }
 
   let qFallback = supabase.from(table).select(selectCols).limit(500)
@@ -179,7 +196,7 @@ async function fetchWithCompanyFallback(table, selectCols, companyId, extraFilte
 export default function Dashboard() {
   const { user } = useAuthStore()
   const companyId = user?.company?.id || 'a0000000-0000-4000-8000-000000000001'
-  const isClient = user?.role?.code === 'client'
+  const isClient = (user?.role?.code || '').toLowerCase() === 'client'
   const clientId = isClient ? user?.client?.id || null : null
 
   const [loading, setLoading] = useState(true)
@@ -198,27 +215,41 @@ export default function Dashboard() {
     setLoading(true)
 
     try {
+      const clientFilter =
+        isClient && clientId ? (q) => q.eq('client_id', clientId) : null
+
       const [clientsData, loansData, invsData, adsData, appsData] = await Promise.all([
-        fetchWithCompanyFallback('clients', 'id', isClient ? null : companyId),
-        fetchWithCompanyFallback(
-          'loans',
-          'id, principal_amount, balance_total, status, client_id',
-          companyId,
-          isClient && clientId ? (q) => q.eq('client_id', clientId) : null
-        ),
-        fetchWithCompanyFallback(
-          'investments',
-          'id, principal_amount, current_balance, status, client_id',
-          companyId,
-          isClient && clientId ? (q) => q.eq('client_id', clientId) : null
-        ),
-        fetchWithCompanyFallback('advertising_campaigns', '*', companyId),
-        fetchWithCompanyFallback(
-          'loan_applications',
-          'id, application_code, requested_amount, currency, status, created_at, client_id, clients(first_name, last_name, full_name)',
-          companyId,
-          isClient && clientId ? (q) => q.eq('client_id', clientId) : null
-        ),
+        isClient
+          ? Promise.resolve([])
+          : fetchWithCompanyFallback('clients', 'id', companyId, null, true),
+        isClient && !clientId
+          ? Promise.resolve([])
+          : fetchWithCompanyFallback(
+              'loans',
+              'id, principal_amount, balance_total, status, client_id',
+              companyId,
+              clientFilter,
+              !isClient
+            ),
+        isClient && !clientId
+          ? Promise.resolve([])
+          : fetchWithCompanyFallback(
+              'investments',
+              'id, principal_amount, current_balance, status, client_id',
+              companyId,
+              clientFilter,
+              !isClient
+            ),
+        fetchWithCompanyFallback('advertising_campaigns', '*', companyId, null, true),
+        isClient && !clientId
+          ? Promise.resolve([])
+          : fetchWithCompanyFallback(
+              'loan_applications',
+              'id, application_code, requested_amount, currency, status, created_at, client_id, clients(first_name, last_name, full_name)',
+              companyId,
+              clientFilter,
+              !isClient
+            ),
       ])
 
       const loanBalance = loansData.reduce(
@@ -246,7 +277,7 @@ export default function Dashboard() {
         loanBalance,
         investmentsCount: invsData.length,
         investmentPrincipal,
-        adsCount: adsData.length,
+        adsCount: liveAds.length,
       })
 
       setRecentApps(sortedApps.slice(0, 6))
@@ -264,8 +295,27 @@ export default function Dashboard() {
 
   const primaryBanner = activeBanners[0] || null
 
-  const columnBars = useMemo(
-    () => [
+  const columnBars = useMemo(() => {
+    if (isClient) {
+      return [
+        {
+          label: 'Préstamos',
+          value: stats.loansCount,
+          gradient: 'linear-gradient(180deg, #1E3A5F 0%, #0D0D0D 100%)',
+        },
+        {
+          label: 'Inversiones',
+          value: stats.investmentsCount,
+          gradient: 'linear-gradient(180deg, #10B981 0%, #047857 100%)',
+        },
+        {
+          label: 'Anuncios',
+          value: stats.adsCount,
+          gradient: 'linear-gradient(180deg, #F59E0B 0%, #B45309 100%)',
+        },
+      ]
+    }
+    return [
       {
         label: 'Clientes',
         value: stats.clientsCount,
@@ -286,15 +336,14 @@ export default function Dashboard() {
         value: stats.adsCount,
         gradient: 'linear-gradient(180deg, #F59E0B 0%, #B45309 100%)',
       },
-    ],
-    [stats]
-  )
+    ]
+  }, [stats, isClient])
 
   const ringSegments = useMemo(
     () => [
       { label: 'Préstamos', value: stats.loansCount, color: '#0D0D0D' },
       { label: 'Inversiones', value: stats.investmentsCount, color: '#C9A84C' },
-      { label: 'Campañas', value: stats.adsCount, color: '#10B981' },
+      { label: 'Anuncios / Campañas', value: stats.adsCount, color: '#10B981' },
       { label: 'Solicitudes Recientes', value: recentApps.length, color: '#3B82F6' },
     ],
     [stats, recentApps.length]
@@ -305,7 +354,6 @@ export default function Dashboard() {
 
   return (
     <div className="space-y-5 animate-fade-in">
-      {/* Banner Activo encima del Dashboard */}
       {primaryBanner && (
         <div
           className="rounded-xl px-4 py-3 flex items-center justify-between gap-3 flex-wrap shadow-sm"
@@ -371,9 +419,13 @@ export default function Dashboard() {
       {/* Encabezado */}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
-          <h2 className="text-xl font-bold text-slate-900">Dashboard General</h2>
+          <h2 className="text-xl font-bold text-slate-900">
+            {isClient ? 'Mi Portal de Cliente' : 'Dashboard General'}
+          </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Resumen operativo en tiempo real de clientes, cartera, inversiones y publicidad
+            {isClient
+              ? 'Tus compromisos activos en préstamos, inversiones, anuncios, amortización y ajustes personales'
+              : 'Resumen operativo en tiempo real de clientes, cartera, inversiones y publicidad'}
           </p>
         </div>
 
@@ -389,7 +441,7 @@ export default function Dashboard() {
           </button>
 
           <a
-            href={buildDashboardWhatsAppUrl(stats)}
+            href={buildDashboardWhatsAppUrl(stats, isClient, user)}
             target="_blank"
             rel="noopener noreferrer"
             className="btn btn-ghost btn-sm text-emerald-700 border border-emerald-200 bg-emerald-50/50 hover:bg-emerald-50"
@@ -397,7 +449,16 @@ export default function Dashboard() {
             <MessageCircle size={14} /> WhatsApp
           </a>
 
-          {!isClient && (
+          {isClient ? (
+            <>
+              <Link to="/reports" className="btn btn-ghost btn-sm border border-slate-200">
+                <FileSpreadsheet size={14} /> Amortización
+              </Link>
+              <Link to="/settings?tab=preferences" className="btn btn-primary btn-sm">
+                <Settings size={14} /> Ajustes y Perfil
+              </Link>
+            </>
+          ) : (
             <Link to="/loans" className="btn btn-primary btn-sm">
               <Plus size={14} /> Ir a Préstamos
             </Link>
@@ -411,21 +472,25 @@ export default function Dashboard() {
         </div>
       ) : (
         <>
-          {/* 4 KPIs superiores */}
-          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <Link to={isClient ? '/dashboard' : '/clients'} className="card p-4 hover:border-amber-400/60 transition-colors">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-slate-500">Clientes</span>
-                <Users size={16} className="text-slate-400" />
-              </div>
-              <p className="text-2xl font-bold text-slate-900 font-numeric mt-2">
-                {stats.clientsCount}
-              </p>
-            </Link>
+          {/* KPIs superiores */}
+          <div className={`grid sm:grid-cols-2 ${isClient ? 'lg:grid-cols-3' : 'lg:grid-cols-4'} gap-4`}>
+            {!isClient && (
+              <Link to="/clients" className="card p-4 hover:border-amber-400/60 transition-colors">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-slate-500">Clientes</span>
+                  <Users size={16} className="text-slate-400" />
+                </div>
+                <p className="text-2xl font-bold text-slate-900 font-numeric mt-2">
+                  {stats.clientsCount}
+                </p>
+              </Link>
+            )}
 
             <Link to="/loans" className="card p-4 hover:border-amber-400/60 transition-colors">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-slate-500">Préstamos</span>
+                <span className="text-xs font-medium text-slate-500">
+                  {isClient ? 'Mis Préstamos' : 'Préstamos'}
+                </span>
                 <Landmark size={16} className="text-slate-400" />
               </div>
               <p className="text-2xl font-bold text-slate-900 font-numeric mt-2">
@@ -438,7 +503,9 @@ export default function Dashboard() {
 
             <Link to="/investments" className="card p-4 hover:border-amber-400/60 transition-colors">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-slate-500">Inversiones</span>
+                <span className="text-xs font-medium text-slate-500">
+                  {isClient ? 'Mis Inversiones' : 'Inversiones'}
+                </span>
                 <TrendingUp size={16} className="text-emerald-600" />
               </div>
               <p className="text-2xl font-bold text-slate-900 font-numeric mt-2">
@@ -451,7 +518,9 @@ export default function Dashboard() {
 
             <Link to="/advertising" className="card p-4 hover:border-amber-400/60 transition-colors">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-slate-500">Publicidad</span>
+                <span className="text-xs font-medium text-slate-500">
+                  {isClient ? 'Anuncios Activos' : 'Publicidad'}
+                </span>
                 <Megaphone size={16} className="text-amber-600" />
               </div>
               <p className="text-2xl font-bold text-slate-900 font-numeric mt-2">
@@ -470,7 +539,9 @@ export default function Dashboard() {
                     Métricas por Módulo (Columnas)
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Comparativa visual de registros activos por área
+                    {isClient
+                      ? 'Resumen visual de tus compromisos y anuncios'
+                      : 'Comparativa visual de registros activos por área'}
                   </p>
                 </div>
               </div>
@@ -485,7 +556,7 @@ export default function Dashboard() {
                     Distribución Operativa (Círculo / Anillo)
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Proporción entre cartera, inversiones, campañas y solicitudes
+                    Proporción entre préstamos, inversiones, anuncios y solicitudes
                   </p>
                 </div>
               </div>
@@ -502,7 +573,9 @@ export default function Dashboard() {
           {/* Últimas Solicitudes de Préstamo */}
           <div className="card p-5 space-y-4">
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-slate-900">Últimas Solicitudes de Préstamo</h3>
+              <h3 className="text-sm font-bold text-slate-900">
+                {isClient ? 'Mis Solicitudes de Préstamo' : 'Últimas Solicitudes de Préstamo'}
+              </h3>
               <Link
                 to="/loans"
                 className="inline-flex items-center gap-1 text-xs font-semibold hover:underline"
@@ -513,7 +586,11 @@ export default function Dashboard() {
             </div>
 
             {recentApps.length === 0 ? (
-              <p className="text-xs text-slate-500 py-4">No hay solicitudes recientes registradas.</p>
+              <p className="text-xs text-slate-500 py-4">
+                {isClient
+                  ? 'No tienes solicitudes de préstamo registradas.'
+                  : 'No hay solicitudes recientes registradas.'}
+              </p>
             ) : (
               <div className="divide-y divide-slate-100">
                 {recentApps.map((app) => {
