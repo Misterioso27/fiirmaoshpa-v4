@@ -78,6 +78,30 @@ function normalizePerms(raw) {
   return Object.keys(raw).length > 0 ? raw : null
 }
 
+function clearSupabaseStorageTokens() {
+  try {
+    const keysToRemove = []
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const k = localStorage.key(i)
+      if (k && (k.startsWith('sb-') || k.includes('supabase.auth.token'))) {
+        keysToRemove.push(k)
+      }
+    }
+    keysToRemove.forEach((k) => localStorage.removeItem(k))
+  } catch (_) {}
+
+  try {
+    const sessionKeys = []
+    for (let i = 0; i < sessionStorage.length; i += 1) {
+      const k = sessionStorage.key(i)
+      if (k && (k.startsWith('sb-') || k.includes('supabase.auth.token'))) {
+        sessionKeys.push(k)
+      }
+    }
+    sessionKeys.forEach((k) => sessionStorage.removeItem(k))
+  } catch (_) {}
+}
+
 async function buildEnrichedUser(authUser) {
   if (!authUser) return null
 
@@ -217,25 +241,20 @@ const useAuthStore = create((set, get) => ({
   },
 
   logout: async () => {
-    set({ loading: true, error: null })
+    clearSupabaseStorageTokens()
+    set({ user: null, loading: false, error: null })
+
     try {
       await Promise.race([
-        supabase.auth.signOut(),
-        new Promise((resolve) => setTimeout(resolve, 2000)),
+        supabase.auth.signOut({ scope: 'local' }),
+        new Promise((resolve) => setTimeout(resolve, 1200)),
       ])
-    } catch (e) {
-      console.error('Error al cerrar sesión:', e)
+    } catch (_) {
+      // No bloquear el cierre de sesión por errores de red
     } finally {
-      try {
-        Object.keys(localStorage).forEach((k) => {
-          if (k.startsWith('sb-') && k.endsWith('-auth-token')) {
-            localStorage.removeItem(k)
-          }
-        })
-      } catch (_) {}
-      set({ user: null, loading: false, error: null })
+      clearSupabaseStorageTokens()
       if (window.location.pathname !== '/login') {
-        window.location.href = '/login'
+        window.location.replace('/login')
       }
     }
   },
